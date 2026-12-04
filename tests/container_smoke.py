@@ -147,16 +147,12 @@ class _MockHandler(BaseHTTPRequestHandler):
         if self.path == GATEWAY_PATH:
             api_key = self.headers.get("Api-Key")
             authorization = self.headers.get("Authorization")
-            if not api_key or authorization:
+            if api_key or authorization != "Bearer ci-mock-token":
                 self._send_json(
                     400,
                     {
                         "error": {
-                            "message": (
-                                "Specify either an API key or an Authorization header, not both."
-                                if api_key and authorization
-                                else "An Api-Key header is required."
-                            )
+                            "message": "An Entra bearer token without an Api-Key header is required."
                         }
                     },
                 )
@@ -316,6 +312,16 @@ def _post_response(url: str, *, store: bool, stream: bool) -> str:
 
 
 def _write_credential_stub(directory: Path) -> None:
+    cli = directory / "az"
+    cli.write_text(
+        "#!/usr/local/bin/python\n"
+        "import json, sys\n"
+        "assert sys.argv[1:] == ['account', 'get-access-token', '--scope', "
+        "'https://ai.gateway.azure.com/Data.All', '--output', 'json']\n"
+        "print(json.dumps({'accessToken': 'ci-mock-token', 'expires_on': 4102444800}))\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
     (directory / "sitecustomize.py").write_text(
         "from azure.core.credentials import AccessToken\n"
         "import azure.identity\n"
@@ -371,7 +377,7 @@ def main() -> None:
                 "--env",
                 "AZURE_AI_GATEWAY_MODEL=gpt-latest",
                 "--env",
-                "AZURE_AI_GATEWAY_API_KEY=ci-mock-key",
+                "PATH=/ci-stubs:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "--env",
                 "TOOLBOX_ENDPOINT=http://host.docker.internal:"
                 f"{mock_port}{TOOLBOX_PATH}?api-version=v1",

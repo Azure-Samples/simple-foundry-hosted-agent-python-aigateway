@@ -39,7 +39,6 @@ quote_env() {
 }
 
 endpoint="$(require_azd_value AZURE_AI_GATEWAY_ENDPOINT)"
-key="$(require_azd_value AZURE_AI_GATEWAY_API_KEY)"
 model="$(require_azd_value AZURE_AI_GATEWAY_MODEL)"
 mini_model="$(require_azd_value AZURE_AI_GATEWAY_MINI_MODEL)"
 toolbox_endpoint="$(require_azd_value TOOLBOX_ENDPOINT)"
@@ -53,7 +52,6 @@ trap 'rm -f "$temp_file"' EXIT
 
 {
   printf 'AZURE_AI_GATEWAY_ENDPOINT=%s\n' "$(quote_env "$endpoint")"
-  printf 'AZURE_AI_GATEWAY_API_KEY=%s\n' "$(quote_env "$key")"
   printf 'AZURE_AI_GATEWAY_MODEL=%s\n' "$(quote_env "$model")"
   printf 'AZURE_AI_GATEWAY_MINI_MODEL=%s\n' "$(quote_env "$mini_model")"
   printf '\n'
