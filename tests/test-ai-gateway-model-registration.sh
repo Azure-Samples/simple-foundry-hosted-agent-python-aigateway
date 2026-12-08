@@ -11,6 +11,29 @@ az bicep build \
   --outfile "$compiled_template" \
   >/dev/null
 
+if ! jq -e '
+  [.resources[] | select(.type | startswith("Microsoft.ApiManagement/aigateways"))
+   | .apiVersion] | length > 0 and all(. == "2026-11-01")
+' "$compiled_template" >/dev/null; then
+  echo "All AI Gateway resources must use the 2026-11-01 GA API." >&2
+  exit 1
+fi
+
+if ! jq -e '
+  (.resources[] | select(.type == "Microsoft.ApiManagement/aigateways/workspaces/modelProviders")
+   | .properties
+   | .modelProviderType == "Foundry"
+     and (.foundry.endpoint | has("url"))
+     and (.authentication.managedIdentity.resource | contains("foundryManagedIdentityResource"))
+     and (has("kind") | not)
+     and (.foundry | has("authentication") | not))
+  and ([.resources[] | select(.type == "Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models")
+        | .properties | has("apiFormat")] | all(. == false))
+' "$compiled_template" >/dev/null; then
+  echo "Foundry registration must use GA provider, endpoint, and authentication shapes without preview apiFormat." >&2
+  exit 1
+fi
+
 actual="$(jq -r '
   .resources[]
   | select(.type == "Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models")
@@ -118,6 +141,20 @@ az bicep build \
   --outfile "$compiled_root_template" \
   >/dev/null
 
+if ! jq -e '
+  .resources[]
+  | select(.properties.parameters.toolServerConfigs != null)
+  | .properties.parameters.toolServerConfigs | tostring
+  | contains("toolServerType") and contains("endpoint")
+    and contains("authentication") and contains("headers")
+    and contains("failClosed")
+    and (contains("credentials") | not)
+    and (contains("failureMode") | not)
+' "$compiled_root_template" >/dev/null; then
+  echo "Declarative GitHub ToolServer configuration must use GA endpoint authentication and failure mode." >&2
+  exit 1
+fi
+
 for output_name in \
   AI_GATEWAY_APP_INSIGHTS_ID \
   AI_GATEWAY_LOG_ANALYTICS_WORKSPACE_ID \
@@ -181,7 +218,6 @@ root_model_input="$(jq -r '
   | select(. != null)
 ' "$compiled_root_template")"
 for token in \
-  "OpenAIChatCompletions" \
   "/openai/v1/chat/completions" \
   "/openai/v1/responses" \
   "mul(variables('gatewayModelDeployments')[copyIndex('value')].capacity, 1000)" \
@@ -288,7 +324,10 @@ for hook in "$repo_root/infra/scripts/configure-ai-gateway.sh" "$repo_root/infra
     'TracesIngestionEndpoint' \
     '3913510d-42f4-4e42-8a64-420c390055eb' \
     'OpenTelemetry' \
-    'credentials' \
+    'authentication' \
+    'telemetryExporterType' \
+    'toolServerType' \
+    'properties.authentication.managedIdentity.resource' \
     'managedIdentity' \
     'https://monitor.azure.com' \
     'workspaces/default/telemetryExporters/applicationInsights'; do

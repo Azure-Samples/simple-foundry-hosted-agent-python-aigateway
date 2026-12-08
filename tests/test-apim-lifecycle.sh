@@ -154,6 +154,10 @@ done
 
 case "$uri" in
   *"/resourceGroups/${resource_group}/providers/Microsoft.ApiManagement/aigateways/${gateway_name}?"*)
+    if [[ "$uri" != *"?api-version=2026-11-01" ]]; then
+      echo "AI Gateway lifecycle requests must use the GA ARM API." >&2
+      exit 2
+    fi
     if [ "$method" = "get" ]; then
       if [ "$(read_state live 0)" != "1" ]; then
         echo "Status Code: 404 ResourceNotFound" >&2
@@ -387,7 +391,7 @@ assert_contains "$error_file" "run 'azd down'"
 assert_contains "$marker_file" "state=pending"
 
 for token in \
-  "2025-09-01-preview" \
+  "2026-11-01" \
   "Microsoft.ApiManagement/aigateways" \
   "Standard" \
   "azd-env-name" \

@@ -87,7 +87,7 @@ AI Gateway also injects:
 
 - `X-MCP-Readonly: true`
 - `X-MCP-Tools: list_pull_requests,list_issues,actions_list`
-- `failureMode: failClosed`
+- `endpoints[].mode: failClosed`
 
 Tool Search is not enabled. The agent has only three known tools and calls all
 three in one parallel tool round, so discovery would add latency without
@@ -277,7 +277,7 @@ separate model account through its Foundry User assignment. The public Azure
 role-definition ID used by the template is
 `53ca6127-db72-4b80-b1b0-d745d6d5456d`.
 
-The AI Gateway module uses the live `2025-09-01-preview` contracts:
+The AI Gateway module and hooks use the `2026-11-01` GA ARM contracts:
 
 - `Microsoft.ApiManagement/aigateways` with SKU `Standard`
 - `Microsoft.ApiManagement/aigateways/workspaces`
@@ -347,34 +347,40 @@ the `azd` postprovision hook. The generated managed resource group has a deny
 assignment that blocks creating this nested role assignment through ARM/Bicep.
 The hook then configures
 `Microsoft.ApiManagement/aigateways/{gatewayName}/workspaces/default/telemetryExporters/applicationInsights`
-as `kind: OpenTelemetry`, with the Application Insights resource ID, OTLP signal
-endpoints, and `openTelemetry.credentials.managedIdentity` audience
+as `telemetryExporterType: OpenTelemetry`, with Application Insights OTLP signal
+destinations as `{url: ...}` objects and `authentication.managedIdentity` audience
 `https://monitor.azure.com`. Metrics
-and logs are sufficient for portal dashboard eligibility; the preview service
+and logs are sufficient for portal dashboard eligibility; the service
 may omit a supplied `tracesEndpoint` from exporter GET responses.
 
-Exporter `kind` is immutable. When replacing an existing legacy
+Exporter `telemetryExporterType` is immutable. When replacing an existing legacy
 `applicationInsights` exporter, the hook deletes it before creating the native
-OpenTelemetry exporter. Do not restore an inline Bicep exporter: its endpoints
+OpenTelemetry exporter. Only the selected exporter configuration is supplied;
+`applicationInsights` is not sent alongside `openTelemetry`. Do not restore an inline Bicep exporter: its endpoints
 and DCR-scoped authorization are only available after Application Insights has
 provisioned its managed resources.
 
 The Foundry model provider uses:
 
-- `kind: Foundry`
-- The model account endpoint returned by Azure
+- `modelProviderType: Foundry`
+- The model account endpoint returned by Azure in `foundry.endpoint.url`
 - Foundry account and deployment resource IDs
-- `authentication.kind: ManagedIdentity`
+- Provider-level `authentication.managedIdentity`
 - Token resource `https://cognitiveservices.azure.com/`
 
 Each model registration includes:
 
-- `apiFormat: OpenAIChatCompletions`
 - `/openai/v1/chat/completions`
 - `/openai/v1/responses`
 - The live `displayName` wire property
 - `deployment.modelName` set to the Foundry deployment name from the final
   segment of the deployment resource ID
+
+The GA contract infers the API format from supported endpoints. GitHub ToolServer
+requests use `toolServerType: mcp`, `endpoints[].mcp.endpoint.url`,
+`endpoints[].mode: failClosed`, and `endpoints[].authentication.headers` as
+`{name, value}` entries. These are ARM request fields; the MCP protocol version,
+Foundry ARM API versions, and model catalog versions are independent and unchanged.
 
 Each catalog model has a per-minute `tokenLimit` policy keyed by `identity`,
 scaled to 1,000 times its Foundry deployment capacity, a `costLimit` budget of
