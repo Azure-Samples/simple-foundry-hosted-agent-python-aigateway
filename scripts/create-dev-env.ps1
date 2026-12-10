@@ -14,11 +14,10 @@ if ((Test-Path $outputPath) -and -not $Force) {
 }
 
 function Get-AzdValue($Name) {
-    try {
-        return ([string](azd env get-value $Name 2>$null)).Trim()
-    } catch {
-        return ""
-    }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $value = azd env get-value $Name 2>$null
+    if ($LASTEXITCODE -eq 0) { return ([string]$value).Trim() }
+    return ""
 }
 
 function Require-AzdValue($Name) {

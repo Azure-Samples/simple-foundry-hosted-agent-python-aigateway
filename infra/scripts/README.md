@@ -5,6 +5,10 @@ and finishing setup that requires a local GitHub credential. `azure.yaml`
 invokes the matching PowerShell scripts on Windows and Bash scripts on POSIX.
 Run the commands in this README from the `infra/scripts/` directory.
 
+PowerShell scripts read Azure CLI JSON and filter it in PowerShell. This avoids
+passing quoted property names and query operators through the Windows
+`az.cmd` wrapper, which can strip quotes or interpret operators as commands.
+
 ## Gateway lifecycle
 
 [`manage-ai-gateway-lifecycle.sh`](manage-ai-gateway-lifecycle.sh) and

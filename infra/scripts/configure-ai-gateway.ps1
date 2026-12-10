@@ -14,18 +14,25 @@ $toolboxName = "repo-digest-tools"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 
 function Get-AzdValue($Name) {
-    try {
-        $value = azd env get-value $Name 2>$null
-        return $value.Trim()
-    } catch {
-        return ""
-    }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $value = azd env get-value $Name 2>$null
+    if ($LASTEXITCODE -eq 0) { return ([string]$value).Trim() }
+    return ""
 }
 
 function First-Value([string[]]$Values) {
     foreach ($value in $Values) {
         if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
     }
+    return ""
+}
+
+function Get-SubscriptionId {
+    $subscription = First-Value @($env:AZURE_SUBSCRIPTION_ID, (Get-AzdValue "AZURE_SUBSCRIPTION_ID"))
+    if (-not [string]::IsNullOrWhiteSpace($subscription)) { return $subscription }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $accountJson = az account show -o json 2>$null
+    if ($LASTEXITCODE -eq 0) { return [string]($accountJson | ConvertFrom-Json).id }
     return ""
 }
 
@@ -52,12 +59,16 @@ function Remove-AzdEnvValues([string[]]$Names) {
 }
 
 function Test-AzRestResource($Uri) {
-    try {
-        az rest --method get --uri $Uri -o none 2>$null | Out-Null
-        return $true
-    } catch {
-        return $false
-    }
+    $PSNativeCommandUseErrorActionPreference = $false
+    az rest --method get --uri $Uri -o none 2>$null | Out-Null
+    return $LASTEXITCODE -eq 0
+}
+
+function Get-OptionalAzRestJson($Uri) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = az rest --method get --uri $Uri -o json 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($output | ConvertFrom-Json)
 }
 
 function Invoke-AzRestPutJson($Uri, $Body) {
@@ -66,6 +77,7 @@ function Invoke-AzRestPutJson($Uri, $Body) {
         $json = $Body | ConvertTo-Json -Depth 30 -Compress
         [IO.File]::WriteAllText($tempFile, $json, [Text.UTF8Encoding]::new($false))
         az rest --method put --uri $Uri --body "@$tempFile" -o none | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Azure REST PUT failed for $Uri." }
     } finally {
         Remove-Item $tempFile -Force -ErrorAction SilentlyContinue
     }
@@ -73,8 +85,10 @@ function Invoke-AzRestPutJson($Uri, $Body) {
 
 function Test-GatewayModelRoute($GatewayUrl, $Model) {
     $uri = $GatewayUrl.TrimEnd("/") + "/default/models/openai/v1/chat/completions"
-    $token = az account get-access-token --subscription $subscriptionId `
-        --scope https://ai.gateway.azure.com/Data.All --query accessToken -o tsv
+    $tokenJson = az account get-access-token --subscription $subscriptionId `
+        --scope https://ai.gateway.azure.com/Data.All -o json
+    if ($LASTEXITCODE -ne 0) { throw "Could not acquire the AI Gateway delegated token; run az login." }
+    $token = [string]($tokenJson | ConvertFrom-Json).accessToken
     $token = Require-Value "AI Gateway delegated token (run az login)" $token
     $headers = @{ Authorization = "Bearer $token" }
     $body = @{
@@ -125,7 +139,9 @@ function Configure-GatewayMonitoring($MonitoringEnabled, $GatewayResourceId, $Su
     $logAnalyticsWorkspaceId = Require-Value "AI_GATEWAY_LOG_ANALYTICS_WORKSPACE_ID" (First-Value @($env:AI_GATEWAY_LOG_ANALYTICS_WORKSPACE_ID, (Get-AzdValue "AI_GATEWAY_LOG_ANALYTICS_WORKSPACE_ID")))
     $gatewayPrincipalId = Require-Value "AI_GATEWAY_PRINCIPAL_ID" (First-Value @($env:AI_GATEWAY_PRINCIPAL_ID, (Get-AzdValue "AI_GATEWAY_PRINCIPAL_ID")))
 
-    $providerState = [string](az provider show --namespace Microsoft.Monitor --query registrationState -o tsv 2>$null)
+    $providerJson = az provider show --namespace Microsoft.Monitor -o json
+    if ($LASTEXITCODE -ne 0) { throw "Could not inspect Microsoft.Monitor registration." }
+    $providerState = [string]($providerJson | ConvertFrom-Json).registrationState
     if ($providerState -ne "Registered") {
         Write-Host "Registering the Microsoft.Monitor resource provider."
         az provider register --namespace Microsoft.Monitor --wait | Out-Null
@@ -139,8 +155,9 @@ function Configure-GatewayMonitoring($MonitoringEnabled, $GatewayResourceId, $Su
     $tracesEndpoint = ""
     $dcrScope = ""
     for ($attempt = 1; $attempt -le 60; $attempt++) {
-        try {
-            $appInsightsProperties = (az rest --method get --uri $appInsightsUri --query properties -o json 2>$null | ConvertFrom-Json)
+        $appInsightsResource = Get-OptionalAzRestJson $appInsightsUri
+        $appInsightsProperties = $appInsightsResource.properties
+        if ($null -ne $appInsightsProperties) {
             $ingestionEndpoint = First-Value @([string]$appInsightsProperties.IngestionEndpoint, [string]$appInsightsProperties.ConnectionString)
             $metricsEndpoint = First-Value @([string]$appInsightsProperties.MetricsIngestionEndpoint, [string]$appInsightsProperties.OTLPMetricsEndpoint)
             $logsEndpoint = First-Value @([string]$appInsightsProperties.LogsIngestionEndpoint, [string]$appInsightsProperties.OTLPLogsEndpoint)
@@ -153,8 +170,6 @@ function Configure-GatewayMonitoring($MonitoringEnabled, $GatewayResourceId, $Su
                 -not [string]::IsNullOrWhiteSpace($dcrScope)) {
                 break
             }
-        } catch {
-            $appInsightsProperties = $null
         }
         Write-Host "Waiting for Application Insights managed DCR/DCE and OTLP endpoints, attempt=$attempt."
         Start-Sleep -Seconds 10
@@ -187,13 +202,9 @@ function Configure-GatewayMonitoring($MonitoringEnabled, $GatewayResourceId, $Su
     Invoke-AzRestPutJson "https://management.azure.com${roleAssignmentId}?api-version=$roleAssignmentsApiVersion" $roleAssignmentBody
 
     $exporterUri = "https://management.azure.com${GatewayResourceId}/workspaces/default/telemetryExporters/applicationInsights?api-version=$aiGatewayApiVersion"
-    $exporterExists = $true
-    try {
-        $exporterKind = [string](az rest --method get --uri $exporterUri --query properties.telemetryExporterType -o tsv 2>$null)
-    } catch {
-        $exporterExists = $false
-        $exporterKind = ""
-    }
+    $exporter = Get-OptionalAzRestJson $exporterUri
+    $exporterExists = $null -ne $exporter
+    $exporterKind = [string]$exporter.properties.telemetryExporterType
     if ($exporterExists -and $exporterKind -ne "OpenTelemetry") {
         Write-Host "Replacing the legacy Application Insights exporter because exporter kind is immutable."
         az rest --method delete --uri $exporterUri -o none
@@ -232,7 +243,7 @@ function Configure-GatewayMonitoring($MonitoringEnabled, $GatewayResourceId, $Su
 }
 
 function Prepare-BicepRbac {
-    $subscriptionId = First-Value @($env:AZURE_SUBSCRIPTION_ID, (Get-AzdValue "AZURE_SUBSCRIPTION_ID"), (az account show --query id -o tsv 2>$null))
+    $subscriptionId = Get-SubscriptionId
     $resourceGroup = First-Value @($env:AI_GATEWAY_RESOURCE_GROUP, (Get-AzdValue "AI_GATEWAY_RESOURCE_GROUP"), $env:RESOURCE_GROUP, $env:AZURE_RESOURCE_GROUP, (Get-AzdValue "RESOURCE_GROUP"), (Get-AzdValue "AZURE_RESOURCE_GROUP"))
     $gatewayName = First-Value @($env:AI_GATEWAY_NAME, (Get-AzdValue "AI_GATEWAY_NAME"))
     if ([string]::IsNullOrWhiteSpace($subscriptionId) -or
@@ -252,16 +263,11 @@ function Prepare-BicepRbac {
         return
     }
 
-    $principalId = [string](az rest --method get --uri $gatewayUri --query identity.principalId -o tsv)
-    try {
-        $accountId = [string](az rest `
-            --method get `
-            --uri "https://management.azure.com${gatewayResourceId}/workspaces/default/modelProviders/foundry?api-version=$aiGatewayApiVersion" `
-            --query "properties.foundry.resourceIds[0]" `
-            -o tsv 2>$null)
-    } catch {
-        $accountId = ""
-    }
+    $gatewayJson = az rest --method get --uri $gatewayUri -o json
+    if ($LASTEXITCODE -ne 0) { throw "Could not read the AI Gateway identity." }
+    $principalId = [string]($gatewayJson | ConvertFrom-Json).identity.principalId
+    $provider = Get-OptionalAzRestJson "https://management.azure.com${gatewayResourceId}/workspaces/default/modelProviders/foundry?api-version=$aiGatewayApiVersion"
+    $accountId = [string](@($provider.properties.foundry.resourceIds)[0])
     if ([string]::IsNullOrWhiteSpace($accountId)) {
         $accountId = Get-AzdValue "FOUNDRY_MODELS_RESOURCE_ID"
     }
@@ -273,11 +279,14 @@ function Prepare-BicepRbac {
     $expectedAssignmentPrincipalId = Get-AzdValue "AI_GATEWAY_FOUNDRY_ROLE_ASSIGNMENT_PRINCIPAL_ID"
     if (-not [string]::IsNullOrWhiteSpace($expectedAssignmentName) -and
         $expectedAssignmentPrincipalId -ne $principalId) {
-        $savedAssignmentId = [string](az role assignment list `
+        $savedAssignmentJson = az role assignment list `
             --subscription $subscriptionId `
             --scope $accountId `
-            --query "[?name=='$expectedAssignmentName'].id | [0]" `
-            -o tsv)
+            -o json
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect the previous Gateway identity's role assignments." }
+        $savedAssignmentId = [string]($savedAssignmentJson | ConvertFrom-Json |
+            Where-Object { $_.name -ceq $expectedAssignmentName } |
+            Select-Object -First 1).id
         if (-not [string]::IsNullOrWhiteSpace($savedAssignmentId)) {
             Write-Host "Removing the previous Gateway identity's Foundry User assignment."
             az role assignment delete --subscription $subscriptionId --ids $savedAssignmentId
@@ -290,8 +299,8 @@ function Prepare-BicepRbac {
         --assignee-object-id $principalId `
         --scope $accountId `
         --role $foundryUserRoleId `
-        --query "[].{id:id,name:name}" `
         -o json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw "Could not inspect the Gateway identity's Foundry role assignments." }
     foreach ($assignment in $assignments) {
         if (-not [string]::IsNullOrWhiteSpace($expectedAssignmentName) -and
             $expectedAssignmentPrincipalId -eq $principalId -and
@@ -316,7 +325,7 @@ if (-not [string]::IsNullOrWhiteSpace($mode)) {
 Write-Host "Finishing the Bicep-provisioned AI Gateway with the local GitHub MCP credential."
 
 $environmentName = Require-Value "AZURE_ENV_NAME" (First-Value @($env:AZURE_ENV_NAME, (Get-AzdValue "AZURE_ENV_NAME")))
-$subscriptionId = Require-Value "AZURE_SUBSCRIPTION_ID" (First-Value @($env:AZURE_SUBSCRIPTION_ID, (Get-AzdValue "AZURE_SUBSCRIPTION_ID"), (az account show --query id -o tsv)))
+$subscriptionId = Require-Value "AZURE_SUBSCRIPTION_ID" (Get-SubscriptionId)
 $resourceGroup = Require-Value "AI_GATEWAY_RESOURCE_GROUP" (First-Value @($env:AI_GATEWAY_RESOURCE_GROUP, (Get-AzdValue "AI_GATEWAY_RESOURCE_GROUP"), $env:RESOURCE_GROUP, $env:AZURE_RESOURCE_GROUP, (Get-AzdValue "RESOURCE_GROUP"), (Get-AzdValue "AZURE_RESOURCE_GROUP")))
 $gatewayName = Require-Value "AI_GATEWAY_NAME" (First-Value @($env:AI_GATEWAY_NAME, (Get-AzdValue "AI_GATEWAY_NAME")))
 $gatewayModel = Require-Value "AZURE_AI_GATEWAY_MODEL" (First-Value @($env:AZURE_AI_GATEWAY_MODEL, (Get-AzdValue "AZURE_AI_GATEWAY_MODEL")))
@@ -338,17 +347,20 @@ if (-not (Test-AzRestResource $gatewayUri)) {
     throw "Bicep did not create the expected Microsoft.ApiManagement/aigateways resource: $gatewayName"
 }
 
-$gatewayState = [string](az rest --method get --uri $gatewayUri --query properties.provisioningState -o tsv)
+$gatewayJson = az rest --method get --uri $gatewayUri -o json
+if ($LASTEXITCODE -ne 0) { throw "Could not read the Bicep-provisioned AI Gateway." }
+$gateway = $gatewayJson | ConvertFrom-Json
+$gatewayState = [string]$gateway.properties.provisioningState
 if ($gatewayState -ne "Succeeded") {
     throw "The Bicep-provisioned AI Gateway is not ready: $gatewayState"
 }
 
-$identityType = [string](az rest --method get --uri $gatewayUri --query identity.type -o tsv)
+$identityType = [string]$gateway.identity.type
 if (@("SystemAssigned", "SystemAssigned, UserAssigned") -notcontains $identityType) {
     throw "Bicep did not enable the required AI Gateway system-assigned identity."
 }
 
-$gatewayHost = Require-Value "AZURE_AI_GATEWAY_ENDPOINT" ([string](az rest --method get --uri $gatewayUri --query "properties.frontend.defaultHostname || properties.gatewayUrl" -o tsv))
+$gatewayHost = Require-Value "AZURE_AI_GATEWAY_ENDPOINT" (First-Value @([string]$gateway.properties.frontend.defaultHostname, [string]$gateway.properties.gatewayUrl))
 if ($gatewayHost.StartsWith("https://", [StringComparison]::OrdinalIgnoreCase)) {
     $gatewayUrl = $gatewayHost
 } elseif ($gatewayHost.StartsWith("http://", [StringComparison]::OrdinalIgnoreCase)) {
@@ -375,7 +387,9 @@ if (-not $workspaceChildrenReady) {
 }
 
 $providerUri = "https://management.azure.com${workspaceResourceId}/modelProviders/foundry?api-version=$aiGatewayApiVersion"
-$providerAuth = [string](az rest --method get --uri $providerUri --query properties.authentication.managedIdentity.resource -o tsv)
+$providerJson = az rest --method get --uri $providerUri -o json
+if ($LASTEXITCODE -ne 0) { throw "Could not read the Bicep-provisioned Foundry provider." }
+$providerAuth = [string]($providerJson | ConvertFrom-Json).properties.authentication.managedIdentity.resource
 if ($providerAuth -ne "https://cognitiveservices.azure.com/") {
     throw "Bicep did not configure the Foundry provider for managed identity."
 }
@@ -387,7 +401,9 @@ Remove-AzdEnvValues @("GITHUB_MCP_TOKEN", "GITHUB_TOKEN")
 $githubToken = ""
 if ($null -ne (Get-Command gh -ErrorAction SilentlyContinue)) {
     $legacyGitHubToken = $env:GITHUB_TOKEN
+    $nativeErrorPreference = $PSNativeCommandUseErrorActionPreference
     try {
+        $PSNativeCommandUseErrorActionPreference = $false
         Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
         if ([string]::IsNullOrWhiteSpace($env:GITHUB_MCP_GH_USER)) {
             $githubToken = [string](gh auth token --hostname github.com 2>$null)
@@ -396,6 +412,7 @@ if ($null -ne (Get-Command gh -ErrorAction SilentlyContinue)) {
         }
         if ($LASTEXITCODE -ne 0) { $githubToken = "" }
     } finally {
+        $PSNativeCommandUseErrorActionPreference = $nativeErrorPreference
         if ($null -eq $legacyGitHubToken) {
             Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
         } else {
@@ -487,14 +504,16 @@ azd env set TOOLBOX_NAME $toolboxName
 
 Write-Host "Connecting Foundry Toolbox using the Bicep-provisioned aigw-github connection."
 
-$toolboxExists = $true
+$nativeErrorPreference = $PSNativeCommandUseErrorActionPreference
 try {
+    $PSNativeCommandUseErrorActionPreference = $false
     $toolboxJson = azd ai toolbox show $toolboxName `
         --no-prompt `
         --project-endpoint $projectEndpoint `
         -o json 2>$null
-} catch {
-    $toolboxExists = $false
+    $toolboxExists = $LASTEXITCODE -eq 0
+} finally {
+    $PSNativeCommandUseErrorActionPreference = $nativeErrorPreference
 }
 if (-not $toolboxExists) {
     Write-Host "Creating the Foundry Toolbox."
@@ -503,6 +522,7 @@ if (-not $toolboxExists) {
         --no-prompt `
         --project-endpoint $projectEndpoint `
         -o json
+    if ($LASTEXITCODE -ne 0) { throw "Foundry Toolbox creation failed." }
 }
 $toolboxEndpoint = ($toolboxJson | Out-String | ConvertFrom-Json).endpoint
 azd env set TOOLBOX_ENDPOINT $toolboxEndpoint
