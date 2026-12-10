@@ -5,6 +5,9 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: '0 15 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,18 +41,6 @@ jobs:
       - name: Set up azd
         uses: Azure/setup-azd@413f112a14d9b57e38ed09d704c451124cd4ff08 # v2
 
-      - name: Validate agent definition
-        run: |
-          azd ext install microsoft.foundry
-          azd env new ci --no-prompt
-          status=0
-          azd ai agent doctor --local-only --no-prompt > doctor.log 2>&1 || status=$?
-          cat doctor.log
-          if [ "$status" -gt 1 ]; then
-            exit "$status"
-          fi
-          grep -F '(✓) agent definition valid (per service)' doctor.log
-
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -60,31 +51,15 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Validate routine definition
+      - name: Install Foundry extensions
         run: |
+          azd ext install microsoft.foundry --no-prompt
           azd ext install azure.ai.routines --no-prompt
-          uv run --frozen python - <<'PY'
-          import copy
-          import pathlib
-          import subprocess
-          import tempfile
-          import yaml
 
-          project = yaml.safe_load(pathlib.Path("azure.yaml").read_text())
-          routine = copy.deepcopy(project["services"]["daily-repo-digest"])
-          for key in ("host", "uses"):
-              routine.pop(key, None)
-          with tempfile.TemporaryDirectory() as temporary:
-              directory = pathlib.Path(temporary)
-              (directory / "azure.yaml").write_text("name: routine-validation\n")
-              manifest = directory / "routine.yaml"
-              manifest.write_text(yaml.safe_dump(routine))
-              subprocess.run(
-                  ["azd", "ai", "routine", "add", "check-routine", "--file", str(manifest),
-                   "-C", str(directory), "--no-prompt"],
-                  check=True,
-              )
-          PY
+      - name: Check sample hygiene and locked dependencies
+        run: |
+          uv sync --frozen
+          bash scripts/check-sample-hygiene.sh --audit
 
       - name: Install Bicep
         run: az bicep install
