@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import mcp
+import yaml
 from agent_framework import Agent, FunctionInvocationContext
 from agent_framework._tools import _validate_arguments_against_schema
 from agent_framework.openai import OpenAIChatClient
@@ -26,6 +27,15 @@ from openai import AsyncOpenAI
 from github_mcp_middleware import compact_github_results
 import main
 import repo_digest_agent
+
+
+class DeploymentConfigurationTests(unittest.TestCase):
+    def test_hosted_agent_uses_service_level_startup_command(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        project = yaml.safe_load((root / "azure.yaml").read_text())
+        service = project["services"]["simple-foundry-hosted-agent-python-aigateway"]
+        self.assertNotIn("config", service)
+        self.assertEqual(service["startupCommand"], "uv run --frozen --no-dev python main.py")
 
 
 class AgentConstructionTests(unittest.TestCase):

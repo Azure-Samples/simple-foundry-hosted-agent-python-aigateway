@@ -18,12 +18,9 @@ azd ext install microsoft.foundry
 
 ## Set up
 
-Sign in with GitHub CLI, then deploy:
+Deploy and install the local dependencies:
 
 ```bash
-gh auth status --hostname github.com
-az login
-azd auth login
 azd up
 uv sync
 ```
