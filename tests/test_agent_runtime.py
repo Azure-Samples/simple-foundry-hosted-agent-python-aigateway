@@ -30,6 +30,20 @@ import repo_digest_agent
 
 
 class DeploymentConfigurationTests(unittest.TestCase):
+    def test_routine_uses_ga_field_names(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        project = yaml.safe_load((root / "azure.yaml").read_text())
+        routine = project["services"]["daily-repo-digest"]
+        self.assertNotIn("agent_name", routine["action"])
+        self.assertNotIn("cron_expression", routine["triggers"]["default"])
+        self.assertNotIn("time_zone", routine["triggers"]["default"])
+        self.assertEqual(
+            routine["action"]["agentName"],
+            "simple-foundry-hosted-agent-python-aigateway",
+        )
+        self.assertEqual(routine["triggers"]["default"]["cronExpression"], "0 9 * * *")
+        self.assertEqual(routine["triggers"]["default"]["timeZone"], "America/Los_Angeles")
+
     def test_hosted_agent_uses_service_level_startup_command(self) -> None:
         root = Path(__file__).resolve().parents[1]
         project = yaml.safe_load((root / "azure.yaml").read_text())

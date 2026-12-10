@@ -28,9 +28,11 @@ uv sync
 For pip instead of uv, create and activate a Python 3.13 virtual environment:
 
 ```bash
-python -m pip install "agent-framework-foundry-hosting>=1.0.0b261022" \
-  "agent-framework-openai>=1.17.0" "azure-identity>=1.26.0" \
-  "python-dotenv>=1.2.4" "tenacity>=9.1.4,<9.2.0"
+python -m pip install "agent-framework-foundry-hosting>=1.0.0b261208" \
+  "agent-framework-openai>=1.18.2" "azure-identity>=1.27.1" \
+  "python-dotenv>=1.2.4" "tenacity>=9.2.1" "cryptography>=50.0.2" \
+  "oauthlib>=4.0.1" "opentelemetry-api>=1.45.3" "opentelemetry-sdk>=1.45.3" \
+  "openai>=3.63.0" "httpx>=0.29.0" "pydantic>=2.14.4" "uvicorn>=0.55.0"
 ```
 
 ## Runtime authentication

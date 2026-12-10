@@ -28,7 +28,7 @@ jobs:
 
       - name: Check public package sources
         run: |
-          if git grep -n 'packagefeed''proxy'; then
+          if git grep -Fn -e 'packagefeed''proxy' -e 'pkgs.visual''studio.com' -e 'pkgs.dev.''azure.com'; then
             echo "::error::Internal package feed references must not be committed."
             exit 1
           else
@@ -59,6 +59,32 @@ jobs:
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
+
+      - name: Validate routine definition
+        run: |
+          azd ext install azure.ai.routines --no-prompt
+          uv run --frozen python - <<'PY'
+          import copy
+          import pathlib
+          import subprocess
+          import tempfile
+          import yaml
+
+          project = yaml.safe_load(pathlib.Path("azure.yaml").read_text())
+          routine = copy.deepcopy(project["services"]["daily-repo-digest"])
+          for key in ("host", "uses"):
+              routine.pop(key, None)
+          with tempfile.TemporaryDirectory() as temporary:
+              directory = pathlib.Path(temporary)
+              (directory / "azure.yaml").write_text("name: routine-validation\n")
+              manifest = directory / "routine.yaml"
+              manifest.write_text(yaml.safe_dump(routine))
+              subprocess.run(
+                  ["azd", "ai", "routine", "add", "check-routine", "--file", str(manifest),
+                   "-C", str(directory), "--no-prompt"],
+                  check=True,
+              )
+          PY
 
       - name: Install Bicep
         run: az bicep install
