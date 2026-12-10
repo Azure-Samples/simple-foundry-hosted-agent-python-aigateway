@@ -5,26 +5,61 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: '0 15 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  windows-lifecycle:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Bash and PowerShell lifecycle tests through az.cmd
+        shell: bash
+        run: bash tests/test-apim-lifecycle.sh
+
   test:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check public package sources
+        run: |
+          if git grep -Fn -e 'packagefeed''proxy' -e 'pkgs.visual''studio.com' -e 'pkgs.dev.''azure.com'; then
+            echo "::error::Internal package feed references must not be committed."
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+
+      - name: Set up azd
+        uses: Azure/setup-azd@413f112a14d9b57e38ed09d704c451124cd4ff08 # v2
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
+
+      - name: Install Foundry extensions
+        run: |
+          azd ext install microsoft.foundry --no-prompt
+          azd ext install azure.ai.routines --no-prompt
+
+      - name: Check sample hygiene and locked dependencies
+        run: |
+          uv sync --frozen
+          bash scripts/check-sample-hygiene.sh --audit
 
       - name: Install Bicep
         run: az bicep install

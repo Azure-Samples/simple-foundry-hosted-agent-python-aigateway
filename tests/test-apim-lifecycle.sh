@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 lifecycle_script="$repo_root/infra/scripts/manage-ai-gateway-lifecycle.sh"
 powershell_script="$repo_root/infra/scripts/manage-ai-gateway-lifecycle.ps1"
 temp_root="$(mktemp -d)"
-trap 'rm -rf "$temp_root"' EXIT
+trap 'result=$?; if [ "$result" -ne 0 ]; then cat "${output_file:-/dev/null}" "${error_file:-/dev/null}" >&2; fi; rm -rf "$temp_root"' EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -25,6 +25,12 @@ assert_not_contains() {
   if grep -Fq "$unexpected" "$file"; then
     fail "did not expect '$unexpected' in $file"
   fi
+}
+
+assert_error_contains() {
+  local normalized
+  normalized="$(sed -E 's/^[[:space:]]*\| ?//' "$1" | tr '\r\n' '  ' | tr -s '[:space:]')"
+  [[ "$normalized" == *"$2"* ]] || fail "expected '$2' in $1"
 }
 
 assert_file_value() {
@@ -72,6 +78,20 @@ environment_name="${STUB_ENVIRONMENT_NAME:-tues}"
 resource_group="${STUB_RESOURCE_GROUP:-rg-tues-abc12345-gateway}"
 gateway_name="${STUB_GATEWAY_NAME:-aigw-abc12345}"
 location="${STUB_GATEWAY_LOCATION:-eastus2}"
+output_format=""
+previous=""
+for argument in "$@"; do
+  if [ "$previous" = "-o" ]; then output_format="$argument"; fi
+  if [ "${STUB_DISALLOW_AZ_QUERY:-0}" = "1" ] && [ "$argument" = "--query" ]; then
+    echo "PowerShell must parse Azure CLI JSON instead of passing JMESPath through az.cmd." >&2
+    exit 2
+  fi
+  previous="$argument"
+done
+if [ "${STUB_REQUIRE_AZ_CMD:-0}" = "1" ]; then
+  [ "${STUB_AZ_CMD:-0}" = "1" ] || { echo "az.cmd wrapper was bypassed" >&2; exit 2; }
+  printf 'called\n' >> "$state_dir/az-cmd-calls"
+fi
 
 read_state() {
   local file="$state_dir/$1"
@@ -91,11 +111,25 @@ increment() {
 }
 
 if [ "${1:-}" = "account" ] && [ "${2:-}" = "show" ]; then
-  printf '%s\n' "$subscription_id"
+  [ "${STUB_ACCOUNT_UNAVAILABLE:-0}" = "0" ] || exit 1
+  if [ "$output_format" = "json" ]; then
+    printf '{"id":"%s"}\n' "$subscription_id"
+  else
+    printf '%s\n' "$subscription_id"
+  fi
   exit 0
 fi
 
 if [ "${1:-}" = "resource" ] && [ "${2:-}" = "list" ]; then
+  if [ "$output_format" = "json" ]; then
+    printf '[{"name":"unrelated","sku":{"name":"Standard"},"tags":{"azd-env-name":"another-environment"}},{"name":"wrong-sku","sku":{"name":"Premium"},"tags":{"azd-env-name":"%s"}}' "$environment_name"
+    if [ "$(read_state live 0)" = "1" ] && [ "${STUB_DISCOVERY_ENABLED:-0}" = "1" ]; then
+      printf ',{"name":"%s","resourceGroup":"%s","location":"%s","sku":{"name":"%s"},"tags":{"azd-env-name":"%s"}}' \
+        "$gateway_name" "$resource_group" "$location" "$(read_state sku Standard)" "$(read_state owner "$environment_name")"
+    fi
+    printf ']\n'
+    exit 0
+  fi
   if [ "$(read_state live 0)" = "1" ] && [ "${STUB_DISCOVERY_ENABLED:-0}" = "1" ]; then
     printf '%s\t%s\t%s\n' "$gateway_name" "$resource_group" "$location"
   fi
@@ -104,32 +138,52 @@ fi
 
 if [ "${1:-}" = "deployment" ] && [ "${2:-}" = "sub" ] && [ "${3:-}" = "list" ]; then
   if [ -n "${STUB_FAILED_DEPLOYMENT:-}" ]; then
-    printf '%s\n' "$STUB_FAILED_DEPLOYMENT"
+    if [ "$output_format" = "json" ]; then
+      printf '[{"name":"%s","properties":{"provisioningState":"Failed","timestamp":"2026-12-10T00:00:00Z"}}]\n' "$STUB_FAILED_DEPLOYMENT"
+    else
+      printf '%s\n' "$STUB_FAILED_DEPLOYMENT"
+    fi
+  elif [ "$output_format" = "json" ]; then
+    printf '[]\n'
   fi
   exit 0
 fi
 
 if [ "${1:-}" = "deployment" ] && [ "${2:-}" = "operation" ] && [ "${3:-}" = "sub" ]; then
+  [ "${STUB_OPERATION_FAILURE:-0}" = "0" ] || exit 1
   if [ -n "${STUB_FAILED_DEPLOYMENT:-}" ]; then
     if [ "${STUB_NESTED_FAILURE:-0}" = "1" ]; then
-      printf '/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Resources/deployments/ai-gateway-test\n' \
-        "$subscription_id" "$resource_group"
+      target="/subscriptions/$subscription_id/resourceGroups/$resource_group/providers/Microsoft.Resources/deployments/ai-gateway-test"
     else
-      printf '/subscriptions/%s/resourceGroups/%s/providers/Microsoft.ApiManagement/aigateways/%s\n' \
-        "$subscription_id" "$resource_group" "$gateway_name"
+      target="/subscriptions/$subscription_id/resourceGroups/$resource_group/providers/Microsoft.ApiManagement/aigateways/$gateway_name"
     fi
+    if [ "$output_format" = "json" ]; then
+      printf '[{"properties":{"statusMessage":{"error":{"code":"FailedIdentityOperation"}},"targetResource":{"id":"%s"}}}]\n' "$target"
+    else
+      printf '%s\n' "$target"
+    fi
+  elif [ "$output_format" = "json" ]; then
+    printf '[]\n'
   fi
   exit 0
 fi
 
 if [ "${1:-}" = "deployment" ] && [ "${2:-}" = "operation" ] && [ "${3:-}" = "group" ]; then
-  printf '/subscriptions/%s/resourceGroups/%s/providers/Microsoft.ApiManagement/aigateways/%s\n' \
-    "$subscription_id" "$resource_group" "$gateway_name"
+  target="/subscriptions/$subscription_id/resourceGroups/$resource_group/providers/Microsoft.ApiManagement/aigateways/$gateway_name"
+  if [ "$output_format" = "json" ]; then
+    printf '[{"properties":{"statusMessage":"ActivationFailed","targetResource":{"id":"%s"}}}]\n' "$target"
+  else
+    printf '%s\n' "$target"
+  fi
   exit 0
 fi
 
 if [ "${1:-}" = "group" ] && [ "${2:-}" = "show" ]; then
-  printf '%s\n' "${STUB_GROUP_OWNER:-$environment_name}"
+  if [ "$output_format" = "json" ]; then
+    printf '{"tags":{"azd-env-name":"%s"}}\n' "${STUB_GROUP_OWNER:-$environment_name}"
+  else
+    printf '%s\n' "${STUB_GROUP_OWNER:-$environment_name}"
+  fi
   exit 0
 fi
 
@@ -154,18 +208,28 @@ done
 
 case "$uri" in
   *"/resourceGroups/${resource_group}/providers/Microsoft.ApiManagement/aigateways/${gateway_name}?"*)
+    if [[ "$uri" != *"?api-version=2026-11-01" ]]; then
+      echo "AI Gateway lifecycle requests must use the GA ARM API." >&2
+      exit 2
+    fi
     if [ "$method" = "get" ]; then
       if [ "$(read_state live 0)" != "1" ]; then
         echo "Status Code: 404 ResourceNotFound" >&2
         exit 1
       fi
-      if [ -n "$query" ]; then
-        printf '%s|%s|%s|%s|%s\n' \
-          "$(read_state provisioning_state Succeeded)" \
-          "$(read_state sku Premium)" \
-          "$(read_state owner "$environment_name")" \
-          "$location" \
-          "$(read_state target_state null)"
+      if [ -n "$query" ] || [ "$output_format" = "json" ]; then
+        if [ "$output_format" = "json" ]; then
+          printf '{"properties":{"provisioningState":"%s","targetProvisioningState":"%s"},"sku":{"name":"%s"},"tags":{"azd-env-name":"%s"},"location":"%s"}\n' \
+            "$(read_state provisioning_state Succeeded)" "$(read_state target_state null)" \
+            "$(read_state sku Standard)" "$(read_state owner "$environment_name")" "$location"
+        else
+          printf '%s|%s|%s|%s|%s\n' \
+            "$(read_state provisioning_state Succeeded)" \
+            "$(read_state sku Standard)" \
+            "$(read_state owner "$environment_name")" \
+            "$location" \
+            "$(read_state target_state null)"
+        fi
         if [ "$(read_state target_state null)" = "Deleting" ] &&
           [ "${STUB_TRANSIENT_DELETE:-0}" = "1" ]; then
           printf '0' > "$state_dir/live"
@@ -192,12 +256,27 @@ STUB
 
 chmod +x "$stub_bin/az" "$stub_bin/azd"
 
+windows_cmd=0
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    windows_cmd=1
+    for command in az azd; do
+      cat > "$stub_bin/$command.cmd" <<'STUB'
+@echo off
+set STUB_AZ_CMD=1
+bash "%~dp0%~n0" %*
+exit /b %errorlevel%
+STUB
+    done
+    ;;
+esac
+
 new_case() {
   local name="$1"
-  case_dir="$temp_root/$name"
+  case_dir="$temp_root/$test_shell-$name"
   mkdir -p "$case_dir"
   printf '0' > "$case_dir/live"
-  printf 'Premium' > "$case_dir/sku"
+  printf 'Standard' > "$case_dir/sku"
   printf 'tues' > "$case_dir/owner"
   printf 'Succeeded' > "$case_dir/provisioning_state"
   output_file="$case_dir/output"
@@ -208,7 +287,10 @@ new_case() {
 run_lifecycle() {
   env \
     PATH="$stub_bin:$PATH" \
+    NO_COLOR=1 \
     STUB_STATE_DIR="$case_dir" \
+    STUB_DISALLOW_AZ_QUERY="$disallow_az_query" \
+    STUB_REQUIRE_AZ_CMD="$require_az_cmd" \
     AZURE_ENV_NAME=tues \
     AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000001 \
     AI_GATEWAY_RESOURCE_GROUP=rg-tues-abc12345-gateway \
@@ -219,13 +301,16 @@ run_lifecycle() {
     APIM_LIFECYCLE_POLL_MAX_SECONDS=0 \
     APIM_LIFECYCLE_IDENTITY_SETTLE_SECONDS="${TEST_SETTLE_SECONDS:-0}" \
     APIM_LIFECYCLE_OPERATION_TIMEOUT_SECONDS="${TEST_TIMEOUT_SECONDS:-2}" \
-    "$lifecycle_script" "$1" >"$output_file" 2>"$error_file"
+    "${lifecycle_command[@]}" "$1" >"$output_file" 2>"$error_file"
 }
 
 run_lifecycle_without_gateway_values() {
   env \
     PATH="$stub_bin:$PATH" \
+    NO_COLOR=1 \
     STUB_STATE_DIR="$case_dir" \
+    STUB_DISALLOW_AZ_QUERY="$disallow_az_query" \
+    STUB_REQUIRE_AZ_CMD="$require_az_cmd" \
     STUB_NO_GATEWAY_VALUES=1 \
     STUB_DISCOVERY_ENABLED="${STUB_DISCOVERY_ENABLED:-0}" \
     STUB_FAILED_DEPLOYMENT="${STUB_FAILED_DEPLOYMENT:-}" \
@@ -233,14 +318,27 @@ run_lifecycle_without_gateway_values() {
     STUB_GROUP_OWNER="${STUB_GROUP_OWNER:-tues}" \
     AZURE_ENV_NAME=tues \
     AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000001 \
+    AI_GATEWAY_RESOURCE_GROUP= \
+    AI_GATEWAY_NAME= \
     AI_GATEWAY_LOCATION=eastus2 \
     APIM_LIFECYCLE_STATE_FILE="$marker_file" \
     APIM_LIFECYCLE_POLL_INITIAL_SECONDS=0 \
     APIM_LIFECYCLE_POLL_MAX_SECONDS=0 \
     APIM_LIFECYCLE_IDENTITY_SETTLE_SECONDS=0 \
     APIM_LIFECYCLE_OPERATION_TIMEOUT_SECONDS=2 \
-    "$lifecycle_script" "$1" >"$output_file" 2>"$error_file"
+    "${lifecycle_command[@]}" "$1" >"$output_file" 2>"$error_file"
 }
+
+command -v pwsh >/dev/null || fail "PowerShell 7 is required for lifecycle parity tests"
+for test_shell in bash powershell; do
+  disallow_az_query=0
+  require_az_cmd=0
+  lifecycle_command=("$lifecycle_script")
+  if [ "$test_shell" = "powershell" ]; then
+    lifecycle_command=(pwsh -NoLogo -NoProfile -File "$powershell_script")
+    disallow_az_query=1
+    require_az_cmd="$windows_cmd"
+  fi
 
 new_case fresh-environment
 run_lifecycle_without_gateway_values prepare
@@ -249,7 +347,7 @@ assert_contains "$output_file" "no lifecycle cleanup is needed"
 
 new_case healthy-preserved
 printf '1' > "$case_dir/live"
-run_lifecycle prepare
+STUB_ACCOUNT_UNAVAILABLE=1 run_lifecycle prepare
 assert_file_value "$case_dir/live" 1
 [ ! -f "$case_dir/delete_count" ] || fail "healthy gateway was deleted"
 assert_contains "$output_file" "Preserving healthy environment-owned AI Gateway"
@@ -320,7 +418,7 @@ if run_lifecycle prepare; then
   fail "mismatched ownership was accepted"
 fi
 [ ! -f "$case_dir/delete_count" ] || fail "mismatched gateway was deleted"
-assert_contains "$error_file" "expected azd-env-name=tues"
+assert_error_contains "$error_file" "expected azd-env-name=tues"
 
 new_case postdown-delete
 printf '1' > "$case_dir/live"
@@ -346,7 +444,7 @@ if run_lifecycle_without_gateway_values prepare; then
 fi
 unset STUB_FAILED_DEPLOYMENT STUB_GROUP_OWNER
 [ ! -f "$marker_file" ] || fail "unowned failure created a lifecycle marker"
-assert_contains "$error_file" "resource group is tagged for azd environment another-environment"
+assert_error_contains "$error_file" "resource group is tagged for azd environment another-environment"
 
 new_case nested-recent-identity-failure
 STUB_FAILED_DEPLOYMENT=tues-nested-failed-deployment
@@ -357,6 +455,18 @@ unset STUB_FAILED_DEPLOYMENT STUB_NESTED_FAILURE
 assert_contains "$marker_file" "failure_id=tues-nested-failed-deployment:"
 assert_contains "$marker_file" "Microsoft.Resources/deployments/ai-gateway-test"
 assert_contains "$marker_file" "state=settled"
+
+if [ "$test_shell" = "powershell" ]; then
+  new_case failed-operation-inspection
+  STUB_FAILED_DEPLOYMENT=tues-failed-deployment STUB_OPERATION_FAILURE=1
+  export STUB_FAILED_DEPLOYMENT STUB_OPERATION_FAILURE
+  if run_lifecycle_without_gateway_values prepare; then
+    fail "operation inspection failure was accepted"
+  fi
+  unset STUB_FAILED_DEPLOYMENT STUB_OPERATION_FAILURE
+  [ ! -f "$marker_file" ] || fail "failed operation inspection created a lifecycle marker"
+  assert_error_contains "$error_file" "could not inspect operations"
+fi
 
 new_case empty-postdown
 run_lifecycle_without_gateway_values cleanup
@@ -381,15 +491,35 @@ if run_lifecycle prepare; then
   fail "identity settle exhaustion reported success"
 fi
 unset TEST_SETTLE_SECONDS TEST_TIMEOUT_SECONDS
-assert_contains "$error_file" "cleanup did not remain quiet"
-assert_contains "$error_file" "rerun 'azd provision'"
-assert_contains "$error_file" "run 'azd down'"
+assert_error_contains "$error_file" "cleanup did not remain quiet"
+assert_error_contains "$error_file" "rerun 'azd provision'"
+assert_error_contains "$error_file" "run 'azd down'"
 assert_contains "$marker_file" "state=pending"
 
+if [ "$require_az_cmd" = "1" ]; then
+  [ -s "$case_dir/az-cmd-calls" ] || fail "PowerShell lifecycle did not execute az.cmd"
+fi
+echo "$test_shell lifecycle matrix passed."
+done
+
+if grep -n -- '--query' "$repo_root"/infra/scripts/*.ps1 "$repo_root"/scripts/*.ps1; then
+  fail "PowerShell scripts must parse Azure CLI JSON without JMESPath arguments"
+fi
+TEST_REPO_ROOT="$repo_root" pwsh -NoLogo -NoProfile -Command '
+  $ErrorActionPreference = "Stop"
+  $paths = @((Join-Path $env:TEST_REPO_ROOT "infra/scripts"), (Join-Path $env:TEST_REPO_ROOT "scripts"))
+  foreach ($file in (Get-ChildItem $paths -Filter *.ps1 -Recurse)) {
+    $tokens = $null
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw ($errors | Out-String) }
+  }
+'
+
 for token in \
-  "2025-09-01-preview" \
+  "2026-11-01" \
   "Microsoft.ApiManagement/aigateways" \
-  "Premium" \
+  "Standard" \
   "azd-env-name" \
   "FailedIdentityOperation" \
   "ActivationFailed" \

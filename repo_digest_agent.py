@@ -1,22 +1,24 @@
 """Repo digest automation agent for the Foundry Hosted Agent sample."""
 
+import asyncio
+import json
 import os
-
+import subprocess
+import time
 from collections.abc import Awaitable, Callable
 
 from agent_framework import Agent
 from agent_framework.openai import OpenAIChatClient
 from agent_framework_foundry_hosting import FoundryToolbox
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
-from openai import Omit
 
 from github_mcp_middleware import compact_github_results
 
 DEFAULT_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "microsoft/agent-framework")
 DEFAULT_GATEWAY_MODEL = "gpt-latest"
 DEFAULT_MAX_OUTPUT_TOKENS = 2_048
-OPENAI_NO_BEARER_AUTH = "workload-identity-auth"
-AI_GATEWAY_TOKEN_SCOPE = "https://azure-api.net/aigateway/.default"
+AI_GATEWAY_TOKEN_SCOPE = "https://ai.gateway.azure.com/.default"
+AI_GATEWAY_DELEGATED_SCOPE = "https://ai.gateway.azure.com/Data.All"
 
 INSTRUCTIONS = f"""
 You create concise daily GitHub repository digests from live repository data.
@@ -57,35 +59,67 @@ def _azure_credential() -> DefaultAzureCredential:
     )
 
 
-def _gateway_settings() -> tuple[str, str | None]:
+def _gateway_settings() -> str:
     gateway_endpoint = os.environ.get("AZURE_AI_GATEWAY_ENDPOINT")
     if not gateway_endpoint:
         raise RuntimeError("Set AZURE_AI_GATEWAY_ENDPOINT to the AI Gateway endpoint.")
 
-    gateway_key = os.environ.get("AZURE_AI_GATEWAY_API_KEY") or None
-    return gateway_endpoint.rstrip("/"), gateway_key
+    return gateway_endpoint.rstrip("/")
 
 
 def _gateway_bearer_token_provider() -> Callable[[], Awaitable[str]]:
-    token_provider = get_bearer_token_provider(_azure_credential(), AI_GATEWAY_TOKEN_SCOPE)
+    if os.environ.get("FOUNDRY_HOSTING_ENVIRONMENT"):
+        token_provider = get_bearer_token_provider(_azure_credential(), AI_GATEWAY_TOKEN_SCOPE)
+
+        async def _managed_token() -> str:
+            return await asyncio.to_thread(token_provider)
+
+        return _managed_token
+
+    token = ""
+    expires_on = 0
+    lock = asyncio.Lock()
+
+    def _acquire_cli_token() -> tuple[str, int]:
+        try:
+            result = subprocess.run(
+                [
+                    "az", "account", "get-access-token",
+                    "--scope", AI_GATEWAY_DELEGATED_SCOPE,
+                    "--output", "json",
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+            )
+            payload = json.loads(result.stdout)
+            value = payload["accessToken"]
+            expiry = int(payload["expires_on"])
+            if not isinstance(value, str) or not value.strip() or expiry <= time.time() + 60:
+                raise ValueError("Invalid token response")
+            return value, expiry
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            raise RuntimeError(
+                "Could not acquire an AI Gateway delegated token. Run az login in the "
+                "gateway tenant and verify access to https://ai.gateway.azure.com/Data.All."
+            ) from None
 
     async def _get_token() -> str:
-        return token_provider()
+        nonlocal token, expires_on
+        async with lock:
+            if time.time() >= expires_on - 300:
+                token, expires_on = await asyncio.to_thread(_acquire_cli_token)
+            return token
 
     return _get_token
 
 
 def _gateway_client() -> OpenAIChatClient:
-    gateway_endpoint, gateway_key = _gateway_settings()
+    gateway_endpoint = _gateway_settings()
     base_url = gateway_endpoint + "/default/models/openai/v1/"
     model = os.environ.get("AZURE_AI_GATEWAY_MODEL", DEFAULT_GATEWAY_MODEL)
-    if gateway_key:
-        return OpenAIChatClient(
-            model=model,
-            base_url=base_url,
-            api_key=OPENAI_NO_BEARER_AUTH,
-            default_headers={"Api-Key": gateway_key},
-        )
     return OpenAIChatClient(
         model=model,
         base_url=base_url,
@@ -106,8 +140,6 @@ def build_agent() -> Agent:
         "store": False,
         "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS,
     }
-    if getattr(getattr(client, "client", None), "_api_key_provider", None) is None:
-        default_options["extra_headers"] = {"Authorization": Omit()}
     return Agent(
         client=client,
         name="daily-repo-digest",

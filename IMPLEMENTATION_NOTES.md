@@ -1,12 +1,27 @@
 # Implementation Notes
 
-These notes describe the public architecture, preview contracts, security
+These notes describe the public architecture, deployment contracts, security
 boundaries, configuration, and validation steps for the sample.
 
 ## Runtime shape
 
 This repository contains a Foundry Hosted Agent. It does not include an Azure
 Functions application.
+
+The hub-and-spoke architecture keeps all model inference and read-only GitHub
+MCP traffic behind AI Gateway:
+
+- **Hub (`infra/ai-gateway/`)**: The standalone AI Gateway
+  (`Microsoft.ApiManagement/aigateways`) owns the model routes, policies,
+  GitHub MCP ToolServer, and upstream GitHub credential.
+- **Agent spoke (`infra/foundry-agents/`)**: The isolated Foundry project,
+  ACR, Storage, and Hosted Agent runtime have no model deployments, direct
+  backing-model credentials, or RBAC on the separate model account. The agent
+  uses Foundry Toolbox for GitHub MCP, not direct upstream access.
+- **Model spoke (`infra/foundry-models/`)**: A dedicated model-only Azure AI
+  Services account (`allowProjectManagement: false`, `disableLocalAuth: true`)
+  hosts `gpt-6.1-sol`, `gpt-6-sol`, and `gpt-5-mini`. Only the gateway's managed
+  identity receives cross-resource runtime access through Foundry User RBAC.
 
 - `main.py` starts an Agent Framework `ResponsesHostServer`.
 - `repo_digest_agent.py` creates the agent, calls the AI Gateway model route,
@@ -26,7 +41,7 @@ Functions application.
 - `infra/foundry-agents/main.bicep` creates the agent project, storage,
   Container Registry, monitoring, connections, and RBAC.
 - `infra/ai-gateway/main.bicep` creates AI Gateway,
-  model provider, model registrations, runtime key, and workspace-based
+  model provider, model registrations, alias-scoped runtime roles, and workspace-based
   Application Insights resource, and invokes
   `infra/foundry-agents/github-connection.bicep` in the agents resource group.
 - `chat.py` is a local console client for the Responses endpoint.
@@ -48,9 +63,9 @@ flowchart LR
   github["GitHub MCP server"]
 
   operator --> agent
-  agent -->|"model request (Entra ID or Api-Key)"| gateway
+  agent -->|"Entra ID and alias Models User"| gateway
   agent -->|"Entra identity"| toolbox
-  toolbox -->|"project managed identity (AI Gateway User RBAC)"| gateway
+  toolbox -->|"project identity and server Tools User"| gateway
   gateway -->|"managed identity and Foundry User RBAC"| models
   gateway -->|"repository-scoped read-only credential"| github
 ```
@@ -74,9 +89,9 @@ Agent -> Foundry Toolbox -> AI Gateway -> GitHub MCP
 
 `toolbox.yaml` declares one MCP source backed by the `aigw-github` project
 connection. Bicep creates that `RemoteTool` / `ProjectManagedIdentity`
-connection (`audience: https://azure-api.net/aigateway`) and assigns the
-`AI Gateway User` (`caad7a21-134e-43f4-a550-c5ffc17e051c`) role on AI Gateway
-to the Foundry project and account managed identities. The postprovision hook
+connection (`audience: https://ai.gateway.azure.com`). The postprovision hook
+assigns AI Gateway Tools User on `workspaces/default/toolServers/github`
+to the Foundry project managed identity and
 creates `repo-digest-tools` through the Foundry data-plane API using that
 connection; it no longer runs `azd ai connection create`. `FoundryToolbox`
 authenticates the agent-to-Toolbox request with Entra identity.
@@ -87,7 +102,7 @@ AI Gateway also injects:
 
 - `X-MCP-Readonly: true`
 - `X-MCP-Tools: list_pull_requests,list_issues,actions_list`
-- `failureMode: failClosed`
+- `endpoints[].mode: failClosed`
 
 Tool Search is not enabled. The agent has only three known tools and calls all
 three in one parallel tool round, so discovery would add latency without
@@ -111,6 +126,14 @@ write, or classic `repo` scope where possible.
 During postprovision, the hook obtains the credential from GitHub CLI. `GH_TOKEN`
 can supply an ephemeral token for local or CI deployment. A dedicated GitHub
 CLI account can be selected with `GITHUB_MCP_GH_USER`.
+
+The active CLI login works for a quick test. A broader-than-recommended
+credential triggers a warning, not a deployment failure. For production,
+prefer a read-only, repository-scoped fine-grained token: an account-wide CLI
+credential is stored in the cloud AI Gateway ToolServer. The
+[least-privilege setup](#tighten-the-github-credential-to-least-privilege)
+includes the portal settings needed to read a public repository you do not
+own, including `microsoft/agent-framework`.
 
 Before storing the credential in the ToolServer, the validator runs an advisory,
 non-blocking check that:
@@ -155,7 +178,7 @@ the command line.
 >   token's settings). Regenerate the token with an **expiration of 7 days or
 >   less** (step 3 below).
 > - **Missing public-repo scope.** A fine-grained token cannot read a repository
->   you do not own unless it is scoped with **Repository access → Public
+>   you do not own unless it is scoped with **Repository access -> Public
 >   repositories (read-only)** (step 5 below). "Only select repositories" cannot
 >   include a repo you do not administer, so it yields no read access.
 >
@@ -170,8 +193,8 @@ the command line.
 ### 1. Create the token in the GitHub portal
 
 1. Open <https://github.com/settings/personal-access-tokens/new>. This is
-   **Settings → Developer settings → Personal access tokens → Fine-grained
-   tokens → Generate new token**.
+   **Settings -> Developer settings -> Personal access tokens -> Fine-grained
+   tokens -> Generate new token**.
 2. **Token name**: for example `foundry-ai-gateway-repo-digest`.
 3. **Expiration**: choose the shortest window that fits your rotation policy. If
    the repository owner belongs to an enterprise that caps fine-grained token
@@ -188,7 +211,7 @@ the command line.
    - For a public repository you do not own, choose **Public repositories
      (read-only)**. This grants the read-only `pull` permission with no
      repository-permission selection required; skip to step 7.
-6. **Repository permissions** (only when you selected a specific repository) —
+6. **Repository permissions** (only when you selected a specific repository) :
    set each of these to **Read-only** and leave everything else at **No
    access**:
    - Metadata (required; auto-selected)
@@ -216,7 +239,7 @@ export GH_TOKEN
 azd provision
 ```
 
-macOS (zsh — the default macOS shell). The `read` prompt syntax differs from
+macOS (zsh; the default macOS shell). The `read` prompt syntax differs from
 bash: the prompt goes *inside* the variable spec as `VAR?prompt`, and `-p` must
 not be used (in zsh `-p` reads from a coprocess, so no prompt appears). Paste
 one line at a time so `read` does not consume the following lines as input:
@@ -272,21 +295,20 @@ The root deployment creates three resource groups:
 - `gateway` for the standalone AI Gateway, Gateway
   monitoring, model provider, model registrations, and model aliases.
 
-The only cross-group runtime authorization is the AI Gateway system identity's
-Foundry User role assignment on the model account. The public Azure
+Only the AI Gateway system identity receives runtime authorization on the
+separate model account through its Foundry User assignment. The public Azure
 role-definition ID used by the template is
 `53ca6127-db72-4b80-b1b0-d745d6d5456d`.
 
-The AI Gateway module uses the live `2025-09-01-preview` contracts:
+The AI Gateway module and hooks use the `2026-11-01` GA ARM contracts:
 
-- `Microsoft.ApiManagement/aigateways` with SKU `Premium`
+- `Microsoft.ApiManagement/aigateways` with SKU `Standard`
 - `Microsoft.ApiManagement/aigateways/workspaces`
 - `Microsoft.ApiManagement/aigateways/workspaces/modelProviders`
 - `Microsoft.ApiManagement/aigateways/workspaces/modelProviders/models`
 - `Microsoft.ApiManagement/aigateways/workspaces/aliases`
 - `Microsoft.ApiManagement/aigateways/workspaces/toolServers`
 - `Microsoft.ApiManagement/aigateways/workspaces/telemetryExporters`
-- `Microsoft.ApiManagement/aigateways/apiKeys`
 
 `Microsoft.ApiManagement/aigateways` is a hidden resource type in the Azure
 Portal until the portal extension rollout completes. Check **Show hidden types**
@@ -298,37 +320,34 @@ collection before configuring the GitHub ToolServer.
 
 The gateway module receives the agents account and project names and managed
 identity principal IDs from the Foundry module outputs, so it waits for project
-provisioning. It assigns the `AI Gateway User`
-(`caad7a21-134e-43f4-a550-c5ffc17e051c`) role on AI Gateway to the Foundry
-project and account managed identities (and optional developer `principalId`),
+provisioning. It assigns AI Gateway Models User
+(`a6b68e3d-a1f0-4c60-8678-237c050cf4ea`) on the primary model alias to the
+optional developer `principalId`,
 and its nested connection module targets the agents resource group. The
 connection target is `<gateway>/default/toolservers/github/mcp`, with
-`authType: ProjectManagedIdentity` (`audience: https://azure-api.net/aigateway`),
+`authType: ProjectManagedIdentity` (`audience: https://ai.gateway.azure.com`),
 `isSharedToAll: true`, and `metadata.type: custom_MCP`. Stable resource names
 and incremental deployments allow repeated `azd up` runs to update the same
 connection.
 
-When `useManagedIdentityForFoundryConnections: false` is explicitly opted into,
-the connection falls back to `CustomKeys` using
-`runtimeApiKey.listSecrets().?primaryKey ?? runtimeApiKey.listSecrets().?key` at
-`2025-09-01-preview` (the live ARM `listSecrets` response returns `primaryKey`
-and `secondaryKey`). The value crosses the module boundary only through an
-`@secure()` parameter (`securestring` in ARM), never an output. Do not log
-resolved deployment parameters or run the hooks with shell tracing/debug
-logging.
+Both postprovision hooks inject the separate GitHub credential, deploy the
+project's AI Gateway Tools User role
+(`dce03f8d-857f-4e40-a90d-67770fa6ecd2`) at the GitHub tool-server scope after
+that server exists, check the primary model route with a delegated Entra token,
+and create the data-plane Toolbox if absent. Failed-resource recovery remains
+in the lifecycle scripts. Neither the account identity nor the developer
+receives tool-server access merely for owning or deploying the gateway.
 
-Both postprovision hooks still retrieve the key with `listSecrets` (preferring
-`key`, with legacy response-field and `listValues` compatibility fallbacks) and
-save `AZURE_AI_GATEWAY_API_KEY` to the local azd environment for
-`create-dev-env.sh`. They also inject the GitHub credential, check model-route
-readiness, and create the data-plane Toolbox if absent. Failed-resource
-recovery remains in the lifecycle scripts.
+Compilation and regression tests verify connection properties, exact runtime
+role scopes, and absence of runtime key resources and retrieval. Live deployment
+is needed to establish token acceptance, role propagation, and Toolbox behavior.
 
-Compilation and regression tests verify the ARM expression, secure parameter,
-dependencies, target, and absence of secret outputs. A fresh and repeated
-`azd up` against the live preview service are still required to validate its
-response contract and Toolbox attachment end to end; compilation alone cannot
-verify a service response.
+The postdeploy hook reads the deployed agent's `instance_identity.principal_id`
+from `azd ai agent show --output json` and deploys
+`infra/ai-gateway/agent-models-user-role.bicep`. That identity receives Models
+User only on the primary alias. It is separate from the Foundry project identity,
+which holds Tools User for the `aigw-github` remote-tool connection. Creating a
+project role does not authorize an agent's own model requests.
 
 ### Native OpenTelemetry monitoring
 
@@ -351,34 +370,40 @@ the `azd` postprovision hook. The generated managed resource group has a deny
 assignment that blocks creating this nested role assignment through ARM/Bicep.
 The hook then configures
 `Microsoft.ApiManagement/aigateways/{gatewayName}/workspaces/default/telemetryExporters/applicationInsights`
-as `kind: OpenTelemetry`, with the Application Insights resource ID, OTLP signal
-endpoints, and `openTelemetry.credentials.managedIdentity` audience
+as `telemetryExporterType: OpenTelemetry`, with Application Insights OTLP signal
+destinations as `{url: ...}` objects and `authentication.managedIdentity` audience
 `https://monitor.azure.com`. Metrics
-and logs are sufficient for portal dashboard eligibility; the preview service
+and logs are sufficient for portal dashboard eligibility; the service
 may omit a supplied `tracesEndpoint` from exporter GET responses.
 
-Exporter `kind` is immutable. When replacing an existing legacy
+Exporter `telemetryExporterType` is immutable. When replacing an existing legacy
 `applicationInsights` exporter, the hook deletes it before creating the native
-OpenTelemetry exporter. Do not restore an inline Bicep exporter: its endpoints
+OpenTelemetry exporter. Only the selected exporter configuration is supplied;
+`applicationInsights` is not sent alongside `openTelemetry`. Do not restore an inline Bicep exporter: its endpoints
 and DCR-scoped authorization are only available after Application Insights has
 provisioned its managed resources.
 
 The Foundry model provider uses:
 
-- `kind: Foundry`
-- The model account endpoint returned by Azure
+- `modelProviderType: Foundry`
+- The model account endpoint returned by Azure in `foundry.endpoint.url`
 - Foundry account and deployment resource IDs
-- `authentication.kind: ManagedIdentity`
+- Provider-level `authentication.managedIdentity`
 - Token resource `https://cognitiveservices.azure.com/`
 
 Each model registration includes:
 
-- `apiFormat: OpenAIChatCompletions`
 - `/openai/v1/chat/completions`
 - `/openai/v1/responses`
 - The live `displayName` wire property
 - `deployment.modelName` set to the Foundry deployment name from the final
   segment of the deployment resource ID
+
+The GA contract infers the API format from supported endpoints. GitHub ToolServer
+requests use `toolServerType: mcp`, `endpoints[].mcp.endpoint.url`,
+`endpoints[].mode: failClosed`, and `endpoints[].authentication.headers` as
+`{name, value}` entries. These are ARM request fields; the MCP protocol version,
+Foundry ARM API versions, and model catalog versions are independent and unchanged.
 
 Each catalog model has a per-minute `tokenLimit` policy keyed by `identity`,
 scaled to 1,000 times its Foundry deployment capacity, a `costLimit` budget of
@@ -391,7 +416,7 @@ Sexual, and Violence. With the default deployment capacities, `gpt-latest` and
 and Violence; the
 postprovision credential PUT preserves that policy. The alias `gpt-latest`
 routes through a three-tier failover chain: `gpt-6.1-sol` at
-priority 0, `gpt-6-sol` at priority 1, and `gpt-5.4-mini` at priority 2. Each
+priority 0, `gpt-6-sol` at priority 1, and `gpt-5-mini` at priority 2. Each
 backend explicitly sets a weight of 100; aliases can instead place multiple
 backends at the same priority with relative weights for traffic splitting. The
 separate `gpt-mini-latest` alias addresses the mini deployment directly. Each
@@ -429,11 +454,11 @@ The model defaults use Global Standard deployments:
 | --- | --- | --- | --- | --- | --- |
 | Primary | `gpt-latest` | `gpt-6.1-sol` | `2026-09-29` | `GlobalStandard` | 20 |
 | Secondary failover | `gpt-6-sol` | `gpt-6-sol` | `2026-09-22` | `GlobalStandard` | 20 |
-| Mini safety net | `gpt-mini-latest` | `gpt-5.4-mini` | `2026-03-17` | `GlobalStandard` | 200 |
+| Mini safety net | `gpt-mini-latest` | `gpt-5-mini` | `2025-08-07` | `GlobalStandard` | 200 |
 
 If the primary deployment is unavailable or its quota is exhausted, AI Gateway
 automatically tries `gpt-6-sol` in a separate quota pool, then the higher-
-capacity `gpt-5.4-mini` deployment. If a model/version is unavailable in the
+capacity `gpt-5-mini` deployment. If a model/version is unavailable in the
 selected region, override its corresponding name and version parameters with a
 supported catalog deployment and keep the remaining fallback tiers configured.
 
@@ -447,21 +472,89 @@ uses an estimate based on the prompt and requested maximum output, so this cap
 reduces avoidable reservation pressure on the follow-up call after MCP tool
 execution.
 
-## Runtime key handling
+## Runtime authentication
 
-Bicep creates `apiKeys/default`. The postprovision hook retrieves the Gateway
-key through `listSecrets` and retains `listValues` as a preview-contract
-fallback. It can reuse the saved azd environment value when a later
-reprovision cannot retrieve the value again.
+All gateway runtime calls use `Authorization: Bearer` with Microsoft Entra ID.
+Hosted identities request `https://ai.gateway.azure.com/.default`. Local runs
+explicitly invoke `az account get-access-token --scope
+https://ai.gateway.azure.com/Data.All`, cache the token in memory, and refresh
+before expiry. AzureCliCredential must not translate Data.All into a resource
+argument. Token acquisition failures stop the request without changing identity
+or falling back to a key.
 
-The Gateway key is sent in the explicit `Api-Key` header. It is not sent as
-`Authorization: Bearer`. The backing Foundry account has local authentication
-disabled, and provisioning does not call the Foundry `listKeys` action.
+Deployment grants **AI Gateway Models User**
+(`a6b68e3d-a1f0-4c60-8678-237c050cf4ea`) to the local developer during
+provisioning and to the deployed agent's `instance_identity.principal_id`
+during the postdeploy hook, only on
+`<gatewayId>/workspaces/default/aliases/primary-router`.
+The callable name is `gpt-latest`. Backend failover needs no additional caller
+role. Selecting `gpt-mini-latest` requires an explicit grant on
+`<gatewayId>/workspaces/default/aliases/mini-router`.
 
-The runtime fails when the Gateway endpoint or key is missing. It has no direct
-Foundry fallback.
+Foundry Toolbox uses the project's `aigw-github` managed-identity connection.
+Only that project identity receives **AI Gateway Tools User**
+(`dce03f8d-857f-4e40-a90d-67770fa6ecd2`) on
+`<gatewayId>/workspaces/default/toolServers/github`. Local agents use Toolbox
+rather than calling the gateway tool server directly.
+
+Management roles do not grant runtime access. HTTP 403 means the caller needs
+the role on the called alias or tool server, or a gateway policy denied the
+request. HTTP 401 requires checking the token audience and tenant. Allow time
+for a newly created role assignment to propagate. The project connection's
+Tools User role does not grant model access to the agent's separate identity.
+
+The deployment creates no gateway runtime keys and persists no gateway tokens.
+The backing Foundry account has local authentication disabled, and provisioning
+does not retrieve its keys. The runtime fails if its endpoint or credential is
+unavailable; it has no direct Foundry fallback.
+
+### Call the model alias directly
+
+After deployment, call the default alias with a delegated Entra token:
+
+```bash
+GATEWAY_ENDPOINT="$(azd env get-value AZURE_AI_GATEWAY_ENDPOINT)"
+TOKEN="$(az account get-access-token \
+  --scope https://ai.gateway.azure.com/Data.All --query accessToken -o tsv)"
+curl --fail-with-body --silent --show-error \
+  "${GATEWAY_ENDPOINT%/}/default/models/openai/v1/chat/completions" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"model":"gpt-latest","messages":[{"role":"user","content":"Reply with ok."}],"max_completion_tokens":128}'
+unset TOKEN
+```
+
+PowerShell equivalent, parsing JSON rather than passing a query through
+Windows `az.cmd`:
+
+```powershell
+$gatewayEndpoint = azd env get-value AZURE_AI_GATEWAY_ENDPOINT
+$token = (az account get-access-token `
+  --scope https://ai.gateway.azure.com/Data.All -o json | ConvertFrom-Json).accessToken
+if ($LASTEXITCODE -ne 0) { throw "Could not obtain an AI Gateway token." }
+try {
+  Invoke-RestMethod -Method Post `
+    -Uri "$($gatewayEndpoint.TrimEnd('/'))/default/models/openai/v1/chat/completions" `
+    -Headers @{ Authorization = "Bearer $token" } -ContentType "application/json" `
+    -Body '{"model":"gpt-latest","messages":[{"role":"user","content":"Reply with ok."}],"max_completion_tokens":128}'
+} finally {
+  $token = $null
+}
+```
+
+Do not print or persist tokens or enable shell tracing. New gateways disable
+key-based runtime access by default. A gateway Owner must enable key access if
+it is needed; this sample provides no key authentication path. The separate
+GitHub credential is used only by the gateway to reach the upstream MCP server.
 
 ## AI Gateway deletion lifecycle
+
+If Azure leaves a failed AI Gateway after an activation or managed-identity
+conflict, rerun `azd up`. The preprovision hook deletes only the terminal-Failed
+`Microsoft.ApiManagement/aigateways` resource tagged for the current azd
+environment and waits for identity cleanup. `azd down` performs the same
+bounded settle process in its postdown hook. If the bound expires, follow the
+exact retry guidance printed by the hook rather than relying on name
+availability alone.
 
 AI Gateway deletion has a live resource phase and an identity cleanup interval.
 The standalone `aigateways` resource does not use the APIM `service` deleted
@@ -512,7 +605,8 @@ platform boundary owns its telemetry.
 The azd environment contains deployment metadata. Do not distribute its
 `.azure/<environment>/.env` file.
 
-Create the smaller local development file with:
+`azd up` and `azd provision` automatically generate the smaller local `.env`
+file from the active azd environment. To create it manually, use:
 
 ```bash
 ./scripts/create-dev-env.sh
@@ -524,14 +618,14 @@ or:
 pwsh ./scripts/create-dev-env.ps1
 ```
 
-The scripts refuse to overwrite `.env` unless explicitly forced, restrict the
-file to the current user, and do not print the Gateway key.
+To refresh an existing file, use `./scripts/create-dev-env.sh --force` or
+`pwsh ./scripts/create-dev-env.ps1 -Force`. The scripts otherwise refuse to
+overwrite `.env`, restrict the file to the current user, and do not print tokens.
 
 The local file contains:
 
 ```bash
 AZURE_AI_GATEWAY_ENDPOINT="https://<gateway-host-name>/"
-AZURE_AI_GATEWAY_API_KEY="<gateway-api-key>"
 AZURE_AI_GATEWAY_MODEL="gpt-latest"
 AZURE_AI_GATEWAY_MINI_MODEL="gpt-mini-latest"
 
@@ -546,6 +640,40 @@ self-telemetry when the Foundry hosting marker is absent. Hosted observability
 remains enabled in Foundry.
 
 ## Validation
+
+### Container smoke test
+
+Build the image and run the zero-auth smoke test:
+
+```bash
+docker build -t daily-repo-digest .
+python tests/container_smoke.py --image daily-repo-digest
+```
+
+The test starts separate containers for local and hosted mode, checks readiness,
+and exercises streaming and non-streaming Responses requests against mock
+AI Gateway and Foundry Toolbox services. Hosted mode sets
+`FOUNDRY_HOSTING_ENVIRONMENT=hosted` and
+`FOUNDRY_PROJECT_ENDPOINT=https://example.services.ai.azure.com/api/projects/test`
+to exercise the real AgentServer startup path. Hosted requests use `store=false`
+because Foundry persistence is outside the offline mocks; local mode also
+checks `store=true`. The hosted test supplies synthetic platform session, user,
+and call IDs. Foundry supplies these identities in production; do not add them
+to the agent's `.env`.
+
+### Deployed-agent smoke test
+
+With an existing Azure login and selected azd environment, verify the deployed
+agent without redeploying, or optionally deploy first:
+
+```bash
+bash tests/test-azd-smoke.sh
+bash tests/test-azd-smoke.sh --deploy
+# Or provision and deploy first:
+bash tests/test-azd-smoke.sh --up
+```
+
+### Local checks
 
 Run:
 
@@ -562,3 +690,16 @@ az bicep build --file infra/foundry-models/main.bicep
 az bicep build --file infra/main.bicep
 docker build .
 ```
+
+## Clean up resources
+
+Delete the resources for the selected azd environment and purge its
+soft-deleted resources:
+
+```bash
+azd down --force --purge
+```
+
+Confirm that the environment's resource groups are gone and its Foundry accounts
+are absent from `az cognitiveservices account list-deleted`. Purge only accounts
+created for that environment.
