@@ -26,6 +26,13 @@ native-command query safety. Audit mode checks the exact locked requirements
 using pinned pip-audit and OSV, without re-resolving dependencies.
 Failures block the PR checks; do not suppress findings or skip checks.
 
+Run the container smoke command from `AGENTS.md` in both local and hosted modes
+(the script runs both by default). Hosted startup sets
+`FOUNDRY_HOSTING_ENVIRONMENT=hosted` and
+`FOUNDRY_PROJECT_ENDPOINT=https://example.services.ai.azure.com/api/projects/test`.
+Require readiness and successful Responses requests in each mode, not just
+local startup, to catch hosted-only AgentServer requirements.
+
 ## Refresh dependencies
 
 1. Make a scratch copy of source files under `/tmp`. Exclude `.azure/`, `.env`,

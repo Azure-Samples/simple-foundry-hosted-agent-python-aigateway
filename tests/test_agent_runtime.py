@@ -51,6 +51,36 @@ class DeploymentConfigurationTests(unittest.TestCase):
         self.assertNotIn("config", service)
         self.assertEqual(service["startupCommand"], "uv run --frozen --no-dev python main.py")
 
+    def test_postup_prints_the_readme_invoke_command_on_both_platforms(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        project = yaml.safe_load((root / "azure.yaml").read_text())
+        command = (
+            'azd ai agent invoke '
+            '"Create a concise daily repo digest for microsoft/agent-framework."'
+        )
+        self.assertIn(command, (root / "README.md").read_text())
+        outputs = []
+        for platform, shell, filename, run in (
+            ("windows", "pwsh", "show-next-steps.ps1", "./infra/scripts/show-next-steps.ps1"),
+            ("posix", "sh", "show-next-steps.sh", "bash ./infra/scripts/show-next-steps.sh"),
+        ):
+            with self.subTest(platform=platform):
+                hook = project["hooks"]["postup"][platform]
+                self.assertEqual(hook, {"shell": shell, "run": run, "interactive": True})
+                path = root / "infra/scripts" / filename
+                arguments = (
+                    ["pwsh", "-NoLogo", "-NoProfile", "-File", str(path)]
+                    if platform == "windows"
+                    else ["bash", str(path)]
+                )
+                result = subprocess.run(
+                    arguments, cwd=root, capture_output=True, text=True, timeout=30
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(command, result.stdout.splitlines())
+                outputs.append(result.stdout)
+        self.assertEqual(outputs[0], outputs[1])
+
 
 class AgentConstructionTests(unittest.TestCase):
     def test_build_agent_uses_configured_client_and_toolbox(self) -> None:

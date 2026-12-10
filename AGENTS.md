@@ -74,6 +74,12 @@ python tests/container_smoke.py --image simple-foundry-hosted-agent-python-aigat
 git diff --check
 ```
 
+The container smoke test must exercise both local and hosted startup. Hosted
+mode sets `FOUNDRY_HOSTING_ENVIRONMENT=hosted` and
+`FOUNDRY_PROJECT_ENDPOINT=https://example.services.ai.azure.com/api/projects/test`.
+Check readiness and Responses requests in both modes so hosted-only AgentServer
+startup requirements cannot regress silently.
+
 Use neutral dependency-maintenance commit messages. Put audit details in the
 appropriate private report, not public commit titles.
 

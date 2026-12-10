@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the container against local mock AI Gateway and Foundry Toolbox endpoints."""
+"""Exercise local and hosted startup against mock AI Gateway and Foundry Toolbox."""
 
 from __future__ import annotations
 
@@ -280,7 +280,7 @@ def _wait_for_readiness(url: str, container: str) -> None:
     raise TimeoutError(f"Agent readiness did not return 200: {last_error}")
 
 
-def _post_response(url: str, *, store: bool, stream: bool) -> str:
+def _post_response(url: str, *, store: bool, stream: bool, hosted: bool) -> str:
     payload = json.dumps(
         {
             "input": "Create a concise daily repo digest for microsoft/agent-framework.",
@@ -288,10 +288,18 @@ def _post_response(url: str, *, store: bool, stream: bool) -> str:
             "stream": stream,
         }
     ).encode()
+    headers = {"Content-Type": "application/json"}
+    if hosted:
+        headers.update(
+            {
+                "x-agent-user-id": "ci-mock-user",
+                "x-agent-foundry-call-id": uuid.uuid4().hex,
+            }
+        )
     request = urllib.request.Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=60) as response:
@@ -341,11 +349,7 @@ def _write_credential_stub(directory: Path) -> None:
     )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", required=True, help="Built container image tag.")
-    args = parser.parse_args()
-
+def run_smoke(image: str, *, hosted: bool) -> None:
     _MockHandler.requests = []
     _MockHandler.session_closed = threading.Event()
     mock_server = ThreadingHTTPServer(("0.0.0.0", 0), _MockHandler)
@@ -389,12 +393,30 @@ def main() -> None:
                 "OTEL_SDK_DISABLED=true",
                 "--env",
                 "MICROSOFT_OTEL_SDKSTATS_DISABLED=true",
-                args.image,
             ]
+            if hosted:
+                run_command.extend(
+                    [
+                        "--env",
+                        "FOUNDRY_HOSTING_ENVIRONMENT=hosted",
+                        "--env",
+                        "FOUNDRY_PROJECT_ENDPOINT=https://example.services.ai.azure.com/api/projects/test",
+                        "--env",
+                        "FOUNDRY_AGENT_SESSION_ID=ci-mock-session",
+                    ]
+                )
+            run_command.append(image)
             subprocess.run(run_command, check=True, capture_output=True, text=True)
             _wait_for_readiness(f"http://127.0.0.1:{host_port}/readiness", container_name)
-            _post_response(f"http://127.0.0.1:{host_port}/responses", store=True, stream=True)
-            _post_response(f"http://127.0.0.1:{host_port}/responses", store=False, stream=False)
+            # Hosted persistence is a live Foundry service, outside these offline mocks.
+            _post_response(
+                f"http://127.0.0.1:{host_port}/responses",
+                store=not hosted, stream=True, hosted=hosted,
+            )
+            _post_response(
+                f"http://127.0.0.1:{host_port}/responses",
+                store=False, stream=False, hosted=hosted,
+            )
 
             gateway_requests = [
                 payload for path, payload in _MockHandler.requests if path == GATEWAY_PATH
@@ -409,7 +431,8 @@ def main() -> None:
                     "The container did not exercise both mocked services: "
                     f"gateway_requests={len(gateway_requests)}, toolbox_methods={toolbox_methods}"
                 )
-        print("Container smoke test passed: readiness and both Responses modes completed.")
+        mode = "hosted" if hosted else "local"
+        print(f"Container smoke test passed ({mode}): readiness and both Responses modes completed.")
     except Exception:
         logs = subprocess.run(
             ["docker", "logs", container_name],
@@ -426,6 +449,14 @@ def main() -> None:
         mock_server.shutdown()
         mock_server.server_close()
         mock_thread.join(timeout=2)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", required=True, help="Built container image tag.")
+    args = parser.parse_args()
+    for hosted in (False, True):
+        run_smoke(args.image, hosted=hosted)
 
 
 if __name__ == "__main__":
