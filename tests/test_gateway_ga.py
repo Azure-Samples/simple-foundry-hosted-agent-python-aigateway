@@ -1,10 +1,176 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+
+class GatewayRegionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            ["az", "bicep", "build", "--file", str(root / "infra/main.bicep"), "--stdout"],
+            capture_output=True, text=True, timeout=90, check=True,
+        )
+        cls.template = json.loads(result.stdout)
+        cls.gateway_module = next(
+            resource for resource in cls.template["resources"]
+            if "ai-gateway-" in resource["name"]
+        )["properties"]
+        cls.agent_module = next(
+            resource for resource in cls.template["resources"]
+            if "foundry-agents-" in resource["name"]
+        )["properties"]
+
+    def evaluate(self, template, value, parameters):
+        """Evaluate the ARM expression subset used by resource locations offline."""
+        if not isinstance(value, str) or not value.startswith("["):
+            return value
+        tokens = iter(re.findall(r"'(?:[^']|'')*'|[A-Za-z_]\w*|\d+|[][(),]", value[1:-1]))
+        token = next(tokens, None)
+
+        def expression():
+            nonlocal token
+            name = token
+            token = next(tokens, None)
+            if name.startswith("'"):
+                node = ("literal", name[1:-1].replace("''", "'"))
+            elif name.isdigit():
+                node = ("literal", int(name))
+            else:
+                self.assertEqual(token, "(")
+                token = next(tokens, None)
+                arguments = []
+                while token != ")":
+                    arguments.append(expression())
+                    if token != ",":
+                        break
+                    token = next(tokens, None)
+                self.assertEqual(token, ")")
+                token = next(tokens, None)
+                node = (name, arguments)
+            while token == "[":
+                token = next(tokens, None)
+                index = expression()
+                self.assertEqual(token, "]")
+                token = next(tokens, None)
+                node = ("index", [node, index])
+            return node
+
+        def run(node):
+            name, args = node
+            if name == "literal":
+                return args
+            if name == "if":
+                return run(args[1] if run(args[0]) else args[2])
+            values = [run(arg) for arg in args]
+            if name == "parameters":
+                key = values[0]
+                result = parameters[key] if key in parameters else template["parameters"][key]["defaultValue"]
+                return self.evaluate(template, result, parameters)
+            if name == "variables":
+                return self.evaluate(template, template["variables"][values[0]], parameters)
+            functions = {
+                "not": lambda item: not item,
+                "empty": lambda item: not item,
+                "contains": lambda items, item: item in items,
+                "index": lambda items, item: items[item],
+                "equals": lambda left, right: left == right,
+                "format": lambda pattern, *items: pattern.format(*items),
+                "length": len,
+                "sub": lambda left, right: left - right,
+                "take": lambda item, count: item[:count],
+            }
+            return functions[name](*values)
+
+        result = run(expression())
+        self.assertIsNone(token)
+        return result
+
+    def monitoring_locations(self, parameters):
+        template = self.gateway_module["template"]
+        return {
+            resource["type"]: self.evaluate(template, resource["location"], parameters)
+            for resource in template["resources"]
+            if resource["type"] in ("Microsoft.Insights/components", "Microsoft.OperationalInsights/workspaces")
+        }
+
+    def test_selected_regions_and_explicit_gateway_override(self):
+        for location, expected in {
+            "eastus": "eastus", "eastus2": "eastus2", "westus": "westus2",
+            "northcentralus": "westcentralus", "swedencentral": "swedencentral",
+            "japaneast": "eastus2",
+        }.items():
+            for override in ("", "westus3"):
+                with self.subTest(location=location, override=override):
+                    parameters = {"location": location, "aiGatewayLocation": override}
+                    gateway_location = self.evaluate(
+                        self.template,
+                        self.gateway_module["parameters"]["gatewayLocation"]["value"],
+                        parameters,
+                    )
+                    self.assertEqual(gateway_location, override or expected)
+                    self.assertEqual(self.evaluate(
+                        self.template, self.template["outputs"]["AI_GATEWAY_LOCATION"]["value"],
+                        parameters,
+                    ), gateway_location)
+                    monitoring = self.monitoring_locations({
+                        "location": location, "gatewayLocation": gateway_location,
+                    })
+                    self.assertEqual(set(monitoring.values()), {
+                        gateway_location if location == "northcentralus" else location,
+                    })
+                    agent_location = self.evaluate(
+                        self.template, self.agent_module["parameters"]["location"]["value"], parameters,
+                    )
+                    for resource in self.agent_module["template"]["resources"]:
+                        if resource["type"] == "Microsoft.Insights/components":
+                            self.assertEqual(self.evaluate(
+                                self.agent_module["template"], resource["location"],
+                                {"location": agent_location},
+                            ), location)
+                            self.assertEqual(resource["properties"]["IngestionMode"], "LogAnalytics")
+
+    def test_standalone_monitoring_fallbacks_and_override(self):
+        for parameters, expected in (
+            ({"location": "northcentralus"}, "centralus"),
+            ({"location": "northcentralus", "gatewayLocation": "eastus2"}, "eastus2"),
+            ({"location": "unsupported", "gatewayLocation": "unsupported"}, "centralus"),
+            ({"location": "eastus", "monitoringLocation": "centralus"}, "centralus"),
+        ):
+            with self.subTest(parameters=parameters):
+                self.assertEqual(set(self.monitoring_locations(parameters).values()), {expected})
+        template = self.gateway_module["template"]
+        self.assertEqual(
+            set(template["parameters"]["monitoringLocation"]["allowedValues"]),
+            {"", *template["variables"]["monitorAccountLocations"]},
+        )
+        self.assertNotIn("northcentralus", template["parameters"]["monitoringLocation"]["allowedValues"])
+
+    def test_monitoring_names_preserve_supported_regions_and_allow_failed_deployment_retry(self):
+        template = self.gateway_module["template"]
+        for location, gateway_location in (("eastus2", "eastus2"), ("japaneast", "eastus2"), ("northcentralus", "westcentralus")):
+            for resource in template["resources"]:
+                if resource["type"] not in ("Microsoft.Insights/components", "Microsoft.OperationalInsights/workspaces"):
+                    continue
+                component = resource["type"] == "Microsoft.Insights/components"
+                name_parameter = "appInsightsName" if component else "logAnalyticsWorkspaceName"
+                base_name = "aigw-test-insights" if component else "aigw-test-logs"
+                parameters = {"location": location, "gatewayLocation": gateway_location, "gatewayName": "aigw-test"}
+                expected = base_name + ("-westcentralus" if location == "northcentralus" else "")
+                self.assertEqual(self.evaluate(template, resource["name"], parameters), expected)
+                self.assertEqual(self.evaluate(template, resource["name"], {
+                    **parameters, name_parameter: "custom-monitoring-name",
+                }), "custom-monitoring-name")
+
+    def test_azd_binds_gateway_region_override(self):
+        root = Path(__file__).resolve().parents[1]
+        parameters = json.loads((root / "infra/main.parameters.json").read_text())
+        self.assertEqual(parameters["parameters"]["aiGatewayLocation"]["value"], "${AI_GATEWAY_LOCATION}")
 
 
 class GatewayGaPayloadTests(unittest.TestCase):

@@ -41,6 +41,24 @@ azd up
 uv sync
 ```
 
+The gateway follows your selected region where supported. For new environments,
+`northcentralus` maps to `westcentralus`, `westus` to `westus2`, and `japaneast`
+to `eastus2`. Existing gateways keep their deployed region. Gateway monitoring
+uses the selected region when Azure Monitor workspaces support it, otherwise
+the gateway region. Foundry agent monitoring stays in the selected region.
+
+If a region already has the subscription limit of five gateways, choose another
+supported gateway region before retrying:
+
+```bash
+azd env set AI_GATEWAY_LOCATION westus3
+azd up
+```
+
+Supported gateway regions are `eastus`, `eastus2`, `westus2`, `westus3`,
+`westcentralus`, and `swedencentral`. An existing gateway cannot move regions;
+use a new azd environment to deploy it elsewhere.
+
 For pip instead of uv, create and activate a Python 3.13+ virtual environment,
 then install the same supported dependencies:
 

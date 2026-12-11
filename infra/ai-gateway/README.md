@@ -9,6 +9,22 @@ and all workspace child resources use the `2026-11-01` GA ARM API.
 When monitoring is enabled, it also provisions Log Analytics and a
 workspace-based Application Insights component (`AzureMonitorWorkspaceIngestionMode: Enabled`).
 
+Monitoring needs a region supported by `Microsoft.Monitor/accounts` because
+Application Insights creates a managed Azure Monitor workspace for its OTLP
+endpoints. Log Analytics and Application Insights use `location` when
+supported, otherwise `gatewayLocation`, otherwise `centralus`. In particular,
+`northcentralus` is not supported. Existing supported monitoring locations
+remain unchanged on redeploy. Optional `monitoringLocation` overrides this
+selection and accepts only the supported regions listed in the template.
+This changes only monitoring placement, not the gateway's own regional support.
+When using this module directly, pass a supported `gatewayLocation` separately
+if `location` is not an AI Gateway region.
+When monitoring uses a different region, default monitoring names gain a region
+suffix so retries do not try to move immutable resources from a failed deployment.
+Explicit `appInsightsName` and `logAnalyticsWorkspaceName` values are honored;
+choose new names if existing resources are in an unsupported region. Resources
+left by a failed deployment are not deleted.
+
 When `deployFoundryProvider` is enabled, the module assigns the Gateway identity
 the Foundry User role on each account in `foundryResourceIds`, registers the
 supplied `foundryModels` under `modelProviders/foundry`, and creates the

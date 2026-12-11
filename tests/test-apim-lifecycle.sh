@@ -60,9 +60,15 @@ if [ "${1:-}" = "env" ] && [ "${2:-}" = "get-value" ]; then
       [ "${STUB_NO_GATEWAY_VALUES:-0}" = "0" ] || exit 1
       printf '%s' "${STUB_GATEWAY_NAME:-aigw-abc12345}"
       ;;
-    AI_GATEWAY_LOCATION) printf '%s' "${STUB_GATEWAY_LOCATION:-eastus2}" ;;
+    AI_GATEWAY_LOCATION) printf '%s' "${STUB_CONFIGURED_LOCATION-eastus2}" ;;
+    AZURE_LOCATION) printf '%s' "${STUB_AZURE_LOCATION:-eastus2}" ;;
     *) exit 1 ;;
   esac
+  exit 0
+fi
+if [ "${1:-} ${2:-} ${3:-}" = "env set AI_GATEWAY_LOCATION" ]; then
+  [ "${STUB_ENV_SET_FAILURE:-0}" = "0" ] || exit 1
+  printf '%s' "$4" > "$STUB_STATE_DIR/preserved_location"
   exit 0
 fi
 exit 1
@@ -121,12 +127,21 @@ if [ "${1:-}" = "account" ] && [ "${2:-}" = "show" ]; then
 fi
 
 if [ "${1:-}" = "resource" ] && [ "${2:-}" = "list" ]; then
+  [ "${STUB_RESOURCE_LIST_FAILURE:-0}" = "0" ] || exit 1
+  if [[ "$*" == *"length("* ]]; then
+    printf '%s' "${STUB_REGIONAL_COUNT:-0}"
+    printf '%s' "$*" > "$state_dir/capacity_query"
+    exit 0
+  fi
   if [ "$output_format" = "json" ]; then
     printf '[{"name":"unrelated","sku":{"name":"Standard"},"tags":{"azd-env-name":"another-environment"}},{"name":"wrong-sku","sku":{"name":"Premium"},"tags":{"azd-env-name":"%s"}}' "$environment_name"
     if [ "$(read_state live 0)" = "1" ] && [ "${STUB_DISCOVERY_ENABLED:-0}" = "1" ]; then
       printf ',{"name":"%s","resourceGroup":"%s","location":"%s","sku":{"name":"%s"},"tags":{"azd-env-name":"%s"}}' \
         "$gateway_name" "$resource_group" "$location" "$(read_state sku Standard)" "$(read_state owner "$environment_name")"
     fi
+    for ((i=0; i<${STUB_REGIONAL_COUNT:-0}; i++)); do
+      printf ',{"name":"other-%s","location":"%s"}' "$i" "${STUB_CAPACITY_LOCATION:-eastus2}"
+    done
     printf ']\n'
     exit 0
   fi
@@ -295,7 +310,7 @@ run_lifecycle() {
     AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000001 \
     AI_GATEWAY_RESOURCE_GROUP=rg-tues-abc12345-gateway \
     AI_GATEWAY_NAME=aigw-abc12345 \
-    AI_GATEWAY_LOCATION=eastus2 \
+    AI_GATEWAY_LOCATION="${TEST_GATEWAY_LOCATION-eastus2}" \
     APIM_LIFECYCLE_STATE_FILE="$marker_file" \
     APIM_LIFECYCLE_POLL_INITIAL_SECONDS=0 \
     APIM_LIFECYCLE_POLL_MAX_SECONDS=0 \
@@ -320,7 +335,7 @@ run_lifecycle_without_gateway_values() {
     AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000001 \
     AI_GATEWAY_RESOURCE_GROUP= \
     AI_GATEWAY_NAME= \
-    AI_GATEWAY_LOCATION=eastus2 \
+    AI_GATEWAY_LOCATION="${TEST_GATEWAY_LOCATION-eastus2}" \
     APIM_LIFECYCLE_STATE_FILE="$marker_file" \
     APIM_LIFECYCLE_POLL_INITIAL_SECONDS=0 \
     APIM_LIFECYCLE_POLL_MAX_SECONDS=0 \
@@ -351,6 +366,45 @@ STUB_ACCOUNT_UNAVAILABLE=1 run_lifecycle prepare
 assert_file_value "$case_dir/live" 1
 [ ! -f "$case_dir/delete_count" ] || fail "healthy gateway was deleted"
 assert_contains "$output_file" "Preserving healthy environment-owned AI Gateway"
+
+for foundry_location in westus japaneast northcentralus; do
+new_case "preserve-legacy-$foundry_location"
+printf '1' > "$case_dir/live"
+TEST_GATEWAY_LOCATION= STUB_CONFIGURED_LOCATION= STUB_AZURE_LOCATION="$foundry_location" run_lifecycle prepare
+assert_file_value "$case_dir/preserved_location" eastus2
+[ ! -f "$case_dir/delete_count" ] || fail "legacy gateway was deleted"
+done
+
+new_case preserve-discovered-location
+printf '1' > "$case_dir/live"
+TEST_GATEWAY_LOCATION= STUB_CONFIGURED_LOCATION= STUB_GATEWAY_LOCATION=westus2 STUB_DISCOVERY_ENABLED=1 run_lifecycle_without_gateway_values prepare
+assert_file_value "$case_dir/preserved_location" westus2
+
+new_case explicit-location-unchanged
+printf '1' > "$case_dir/live"
+TEST_GATEWAY_LOCATION=westus2 run_lifecycle prepare
+[ ! -f "$case_dir/preserved_location" ] || fail "explicit gateway location was overwritten"
+
+new_case preserve-location-failure
+printf '1' > "$case_dir/live"
+if TEST_GATEWAY_LOCATION= STUB_CONFIGURED_LOCATION= STUB_ENV_SET_FAILURE=1 run_lifecycle prepare; then
+  fail "azd location persistence failure was ignored"
+fi
+assert_error_contains "$error_file" "could not preserve the existing AI Gateway location"
+[ ! -f "$case_dir/delete_count" ] || fail "gateway was deleted after persistence failed"
+
+new_case regional-capacity
+if TEST_GATEWAY_LOCATION= STUB_CONFIGURED_LOCATION= STUB_AZURE_LOCATION=northcentralus STUB_REGIONAL_COUNT=5 STUB_CAPACITY_LOCATION=westcentralus run_lifecycle_without_gateway_values prepare; then
+  fail "regional gateway limit was ignored"
+fi
+assert_error_contains "$error_file" "region westcentralus already has 5 AI Gateways"
+assert_error_contains "$error_file" "azd env set AI_GATEWAY_LOCATION"
+
+new_case regional-capacity-read-failure
+if STUB_RESOURCE_LIST_FAILURE=1 run_lifecycle prepare; then
+  fail "regional capacity read failure was ignored"
+fi
+assert_error_contains "$error_file" "could not check AI Gateway regional capacity"
 
 new_case failed-owned-discovered
 printf '1' > "$case_dir/live"
