@@ -2,12 +2,69 @@ targetScope = 'resourceGroup'
 
 param location string
 param gatewayLocation string = location
+@allowed([
+  ''
+  'eastus'
+  'australiacentral'
+  'australiaeast'
+  'australiasoutheast'
+  'austriaeast'
+  'belgiumcentral'
+  'brazilsouth'
+  'canadacentral'
+  'canadaeast'
+  'centralindia'
+  'centralus'
+  'chilecentral'
+  'denmarkeast'
+  'eastasia'
+  'eastus2'
+  'francecentral'
+  'germanywestcentral'
+  'southeastasia3'
+  'indiasouthcentral'
+  'indonesiacentral'
+  'israelcentral'
+  'italynorth'
+  'japaneast'
+  'japanwest'
+  'jioindiacentral'
+  'jioindiawest'
+  'koreacentral'
+  'koreasouth'
+  'malaysiawest'
+  'mexicocentral'
+  'newzealandnorth'
+  'northeurope'
+  'norwayeast'
+  'polandcentral'
+  'southafricanorth'
+  'southcentralus'
+  'southeastasia'
+  'southindia'
+  'spaincentral'
+  'swedencentral'
+  'switzerlandnorth'
+  'taiwannorth'
+  'uaenorth'
+  'uksouth'
+  'ukwest'
+  'westcentralus'
+  'westeurope'
+  'westus'
+  'westus2'
+  'westus3'
+  'eastus2euap'
+  'centraluseuap'
+])
+@description('Optional monitoring region supported by Microsoft.Monitor/accounts. Defaults to location when supported, then gatewayLocation, then centralus.')
+param monitoringLocation string = ''
 param gatewayName string
 param tags object = {}
 param enableMonitoring bool = false
 param deployApimGatewayViaBicep bool = true
-param appInsightsName string = '${gatewayName}-insights'
-param logAnalyticsWorkspaceName string = take('${gatewayName}-logs', 63)
+param appInsightsName string = ''
+param logAnalyticsWorkspaceName string = ''
 param deployFoundryProvider bool = false
 param foundryProviderName string = 'foundry'
 param foundryProviderDisplayName string = 'Foundry'
@@ -32,6 +89,67 @@ var aiGatewayApiVersion = '2026-11-01'
 var appInsightsApiVersion = '2020-02-02'
 var logAnalyticsApiVersion = '2023-09-01'
 var telemetryWorkspaceName = 'default'
+// OTLP ingestion creates a managed Microsoft.Monitor/accounts resource.
+var monitorAccountLocations = [
+  'eastus'
+  'australiacentral'
+  'australiaeast'
+  'australiasoutheast'
+  'austriaeast'
+  'belgiumcentral'
+  'brazilsouth'
+  'canadacentral'
+  'canadaeast'
+  'centralindia'
+  'centralus'
+  'chilecentral'
+  'denmarkeast'
+  'eastasia'
+  'eastus2'
+  'francecentral'
+  'germanywestcentral'
+  'southeastasia3'
+  'indiasouthcentral'
+  'indonesiacentral'
+  'israelcentral'
+  'italynorth'
+  'japaneast'
+  'japanwest'
+  'jioindiacentral'
+  'jioindiawest'
+  'koreacentral'
+  'koreasouth'
+  'malaysiawest'
+  'mexicocentral'
+  'newzealandnorth'
+  'northeurope'
+  'norwayeast'
+  'polandcentral'
+  'southafricanorth'
+  'southcentralus'
+  'southeastasia'
+  'southindia'
+  'spaincentral'
+  'swedencentral'
+  'switzerlandnorth'
+  'taiwannorth'
+  'uaenorth'
+  'uksouth'
+  'ukwest'
+  'westcentralus'
+  'westeurope'
+  'westus'
+  'westus2'
+  'westus3'
+  'eastus2euap'
+  'centraluseuap'
+]
+var defaultMonitoringLocation = contains(monitorAccountLocations, gatewayLocation) ? gatewayLocation : 'centralus'
+var effectiveMonitoringLocation = !empty(monitoringLocation) ? monitoringLocation : contains(monitorAccountLocations, location) ? location : defaultMonitoringLocation
+// New names avoid moving immutable monitoring resources left by a failed deployment.
+var monitoringNameSuffix = effectiveMonitoringLocation == location ? '' : '-${effectiveMonitoringLocation}'
+var defaultAppInsightsName = empty(monitoringNameSuffix) ? take('${gatewayName}-insights', 64) : '${take(gatewayName, 64 - length('-insights${monitoringNameSuffix}'))}-insights${monitoringNameSuffix}'
+var defaultLogAnalyticsWorkspaceName = empty(monitoringNameSuffix) ? take('${gatewayName}-logs', 63) : '${take(gatewayName, 63 - length('-logs${monitoringNameSuffix}'))}-logs${monitoringNameSuffix}'
 var aiGatewayModelsUserRoleDefinitionId = 'a6b68e3d-a1f0-4c60-8678-237c050cf4ea'
 var normalizedFoundryEndpoint = endsWith(foundryEndpoint, '/') ? foundryEndpoint : '${foundryEndpoint}/'
 var optionalIpFilterPolicies = empty(allowedCallerCidrRanges)
@@ -82,8 +200,8 @@ module foundryUserRoleAssignments './foundry-user-role.bicep' = [for (foundryRes
 }]
 
 resource logAnalyticsWorkspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = if (enableMonitoring) {
-  name: logAnalyticsWorkspaceName
-  location: location
+  name: !empty(logAnalyticsWorkspaceName) ? logAnalyticsWorkspaceName : defaultLogAnalyticsWorkspaceName
+  location: effectiveMonitoringLocation
   tags: tags
   properties: {
     retentionInDays: 30
@@ -97,8 +215,8 @@ resource logAnalyticsWorkspace 'Microsoft.OperationalInsights/workspaces@2023-09
 }
 
 resource gatewayAppInsights 'Microsoft.Insights/components@2020-02-02' = if (enableMonitoring) {
-  name: appInsightsName
-  location: location
+  name: !empty(appInsightsName) ? appInsightsName : defaultAppInsightsName
+  location: effectiveMonitoringLocation
   kind: 'web'
   tags: tags
   properties: {

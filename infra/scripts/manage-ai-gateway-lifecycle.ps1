@@ -30,7 +30,9 @@ $recentDeploymentLimit = Get-IntegerSetting "APIM_LIFECYCLE_RECENT_DEPLOYMENT_LI
 
 function Get-AzdValue($Name) {
     $value = & azd env get-value $Name 2>$null
-    if ($LASTEXITCODE -eq 0) { return ([string]$value).Trim() }
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($value)) {
+        return ([string]$value).Trim()
+    }
     return ""
 }
 
@@ -46,6 +48,31 @@ function First-Value([object[]]$Values) {
 
 function ConvertTo-LocationName($Location) {
     return ([string]$Location).Replace(" ", "").ToLowerInvariant()
+}
+
+function Get-DefaultGatewayLocation {
+    $location = ConvertTo-LocationName (First-Value @($env:AZURE_LOCATION, (Get-AzdValue "AZURE_LOCATION"), $defaultAiGatewayLocation))
+    switch ($location) {
+        "northcentralus" { return "westcentralus" }
+        "westus" { return "westus2" }
+        "japaneast" { return "eastus2" }
+        default { return $location }
+    }
+}
+
+function Test-RegionalGatewayLimit {
+    if ($Mode -ne "prepare") { return }
+    $resourcesJson = & az resource list --subscription $subscriptionId `
+        --resource-type Microsoft.ApiManagement/aigateways -o json
+    if ($LASTEXITCODE -ne 0) {
+        throw "AI Gateway lifecycle error: could not check AI Gateway regional capacity; check Azure sign-in and subscription read access."
+    }
+    $count = @($resourcesJson | ConvertFrom-Json | Where-Object {
+        (ConvertTo-LocationName $_.location) -eq $gatewayLocation
+    }).Count
+    if ($count -ge 5) {
+        throw "AI Gateway lifecycle error: region $gatewayLocation already has $count AI Gateways (limit 5). Choose another supported region with 'azd env set AI_GATEWAY_LOCATION <region>', then rerun 'azd up'."
+    }
 }
 
 function Get-NowEpoch {
@@ -292,6 +319,13 @@ function Assert-LiveOwnership($Record) {
     }
     if (-not [string]::IsNullOrWhiteSpace($Record.Location) -and $Record.Location -ne "null") {
         $script:gatewayLocation = ConvertTo-LocationName $Record.Location
+        if ($Mode -eq "prepare" -and [string]::IsNullOrWhiteSpace($configuredGatewayLocation)) {
+            & azd env set AI_GATEWAY_LOCATION $gatewayLocation
+            if ($LASTEXITCODE -ne 0) {
+                throw "AI Gateway lifecycle error: could not preserve the existing AI Gateway location in the azd environment."
+            }
+            $script:configuredGatewayLocation = $gatewayLocation
+        }
         Update-ResourceUris
     }
 }
@@ -380,11 +414,14 @@ $gatewayName = First-Value @(
     (Get-AzdValue "AI_GATEWAY_NAME"),
     (Get-MarkerValue "gateway_name")
 )
-$gatewayLocation = First-Value @(
+$configuredGatewayLocation = First-Value @(
     $env:AI_GATEWAY_LOCATION,
-    (Get-AzdValue "AI_GATEWAY_LOCATION"),
+    (Get-AzdValue "AI_GATEWAY_LOCATION")
+)
+$gatewayLocation = First-Value @(
+    $configuredGatewayLocation,
     (Get-MarkerValue "location"),
-    $defaultAiGatewayLocation
+    (Get-DefaultGatewayLocation)
 )
 $gatewayLocation = ConvertTo-LocationName $gatewayLocation
 $markerState = Get-MarkerValue "state"
@@ -398,6 +435,7 @@ if ([string]::IsNullOrWhiteSpace($resourceGroup) -or [string]::IsNullOrWhiteSpac
             Write-Host "No existing or recently failed AI Gateway belongs to azd environment $environmentName; no lifecycle cleanup is needed."
             return
         }
+        Test-RegionalGatewayLimit
         Write-Host "No existing or recently failed AI Gateway belongs to azd environment $environmentName; no lifecycle cleanup is needed."
         return
     }
@@ -445,6 +483,7 @@ if ($null -ne $record) {
         }
     }
 } else {
+    Test-RegionalGatewayLimit
     if ($Mode -eq "cleanup") {
         $quietStart = Get-NowEpoch
     } elseif ($markerState -eq "pending" -and -not [string]::IsNullOrWhiteSpace($markerActionEpoch)) {

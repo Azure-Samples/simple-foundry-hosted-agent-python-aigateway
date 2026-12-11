@@ -77,6 +77,33 @@ normalize_location() {
   printf '%s' "$1" | tr -d ' ' | tr '[:upper:]' '[:lower:]'
 }
 
+default_gateway_location() {
+  local location
+  location="$(normalize_location "$(first_value "${AZURE_LOCATION:-}" "$(azd_value AZURE_LOCATION)" "$DEFAULT_AI_GATEWAY_LOCATION")")"
+  case "$location" in
+    northcentralus) printf 'westcentralus' ;;
+    westus) printf 'westus2' ;;
+    japaneast) printf 'eastus2' ;;
+    *) printf '%s' "$location" ;;
+  esac
+}
+
+check_regional_gateway_limit() {
+  [ "$mode" = "prepare" ] || return 0
+  local count
+  if ! count="$(az resource list --subscription "$subscription_id" \
+    --resource-type Microsoft.ApiManagement/aigateways \
+    --query "length([?location=='${gateway_location}'])" -o tsv)"; then
+    fail "could not check AI Gateway regional capacity; check Azure sign-in and subscription read access."
+  fi
+  case "$count" in
+    ''|*[!0-9]*) fail "Azure returned an invalid AI Gateway regional resource count." ;;
+  esac
+  if [ "$count" -ge 5 ]; then
+    fail "region ${gateway_location} already has ${count} AI Gateways (limit 5). Choose another supported region with 'azd env set AI_GATEWAY_LOCATION <region>', then rerun 'azd up'."
+  fi
+}
+
 now_epoch() {
   date +%s
 }
@@ -360,6 +387,11 @@ validate_live_ownership() {
     fail "refusing ${resource_group}/${gateway_name}; expected azd-env-name=${environment_name} but found ${live_owner:-missing}."
   if [ -n "$live_location" ] && [ "$live_location" != "null" ]; then
     gateway_location="$(normalize_location "$live_location")"
+    if [ "$mode" = "prepare" ] && [ -z "$configured_gateway_location" ]; then
+      azd env set AI_GATEWAY_LOCATION "$gateway_location" ||
+        fail "could not preserve the existing AI Gateway location in the azd environment."
+      configured_gateway_location="$gateway_location"
+    fi
   fi
 }
 
@@ -446,11 +478,13 @@ gateway_name="$(first_value \
   "${AI_GATEWAY_NAME:-}" \
   "$(azd_value AI_GATEWAY_NAME)" \
   "$(marker_value gateway_name)")"
-gateway_location="$(first_value \
+configured_gateway_location="$(first_value \
   "${AI_GATEWAY_LOCATION:-}" \
-  "$(azd_value AI_GATEWAY_LOCATION)" \
+  "$(azd_value AI_GATEWAY_LOCATION)")"
+gateway_location="$(first_value \
+  "$configured_gateway_location" \
   "$(marker_value location)" \
-  "$DEFAULT_AI_GATEWAY_LOCATION")"
+  "$(default_gateway_location)")"
 gateway_location="$(normalize_location "$gateway_location")"
 marker_state="$(marker_value state)"
 marker_action_epoch="$(marker_value action_epoch)"
@@ -460,6 +494,7 @@ recent_failure_id=""
 if [ -z "$resource_group" ] || [ -z "$gateway_name" ]; then
   if ! discover_live_gateway; then
     if ! find_recent_identity_failure; then
+      check_regional_gateway_limit
       echo "No existing or recently failed AI Gateway belongs to azd environment ${environment_name}; no lifecycle cleanup is needed."
       exit 0
     fi
@@ -515,6 +550,7 @@ if [ "$live_exists" = true ]; then
     fi
   fi
 else
+  check_regional_gateway_limit
   if [ "$mode" = "cleanup" ]; then
     quiet_start="$(now_epoch)"
   elif [ "$marker_state" = "pending" ] && [ -n "$marker_action_epoch" ]; then

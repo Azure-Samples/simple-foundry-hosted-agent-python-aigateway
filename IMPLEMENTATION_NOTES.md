@@ -439,7 +439,7 @@ The Foundry region allowlist is:
 - `swedencentral`
 - `japaneast`
 
-The AI Gateway preview region allowlist is:
+The AI Gateway region allowlist is:
 
 - `westus2`
 - `westus3`
@@ -447,6 +447,31 @@ The AI Gateway preview region allowlist is:
 - `westcentralus`
 - `swedencentral`
 - `eastus2`
+
+For new environments, the gateway uses the selected Foundry region when it is
+`eastus`, `eastus2`, or `swedencentral`. Otherwise `northcentralus` maps to
+`westcentralus`, `westus` to `westus2`, and `japaneast` to `eastus2`.
+`azd env set AI_GATEWAY_LOCATION <region>` overrides that mapping. The
+preprovision lifecycle hook saves an existing gateway's deployed region when
+no override is set, preserving older environments that used `eastus2`.
+The hook checks the five-gateway regional subscription limit before creating
+a gateway. If the limit is reached, select another supported region and rerun
+`azd up`. Existing gateways cannot move regions; use a new environment instead.
+
+Gateway Application Insights enables Azure Monitor workspace ingestion for
+native OTLP metrics, logs, and traces. Its managed `Microsoft.Monitor/accounts`
+resource does not support `northcentralus`. Gateway Application Insights and
+Log Analytics stay in the selected region when supported, otherwise they use
+the gateway region (or `centralus` if neither region is supported). This keeps
+monitoring locations unchanged in existing supported regions. Foundry agent
+Application Insights uses Log Analytics ingestion and stays in the selected
+Foundry region, including `northcentralus`.
+When monitoring falls back to another region, its default resource names include
+that region. This lets a failed `northcentralus` deployment retry without moving
+the Log Analytics workspace already created there. Existing supported-region
+names stay unchanged. Explicit monitoring names are honored; if they refer to
+resources in an unsupported region, choose new names before retrying. The
+template does not delete resources left by an earlier failed deployment.
 
 The model defaults use Global Standard deployments:
 

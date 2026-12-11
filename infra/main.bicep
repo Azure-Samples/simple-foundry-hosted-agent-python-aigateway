@@ -19,10 +19,11 @@ param environmentName string = 'dailydigest'
   'swedencentral'
   'japaneast'
 ])
-@description('Routines-supported Azure region for Foundry, storage, ACR, and monitoring resources.')
+@description('Routines-supported Azure region for Foundry, storage, ACR, and hosted-agent monitoring.')
 param location string
 
 @allowed([
+  ''
   'westus2'
   'westus3'
   'eastus'
@@ -30,8 +31,8 @@ param location string
   'swedencentral'
   'eastus2'
 ])
-@description('Azure region for the Microsoft.ApiManagement/aigateways resource.')
-param aiGatewayLocation string = 'eastus2'
+@description('Optional AI Gateway region override. Otherwise uses the selected region or a supported regional mapping.')
+param aiGatewayLocation string = ''
 
 @description('Optional Azure AD user or service principal object ID for development access.')
 param principalId string = ''
@@ -155,6 +156,15 @@ param secondaryModelName string = 'gpt-6-sol'
 param secondaryModelVersion string = '2026-09-22'
 
 var resourceToken = take(toLower(uniqueString(subscription().id, environmentName, location)), 8)
+var aiGatewayRegionMapping = {
+  eastus: 'eastus'
+  eastus2: 'eastus2'
+  westus: 'westus2'
+  northcentralus: 'westcentralus'
+  swedencentral: 'swedencentral'
+  japaneast: 'eastus2'
+}
+var effectiveAiGatewayLocation = !empty(aiGatewayLocation) ? aiGatewayLocation : aiGatewayRegionMapping[location]
 var environmentLabel = toLower(environmentName)
 var tags = { 'azd-env-name': environmentName }
 var effectiveGatewayResourceGroupName = !empty(gatewayResourceGroupName) ? gatewayResourceGroupName : 'rg-${environmentLabel}-${resourceToken}-gateway'
@@ -166,8 +176,6 @@ var effectiveAiProjectName = !empty(aiProjectName) ? aiProjectName : 'proj-${res
 var effectiveAiStorageName = !empty(aiStorageName) ? aiStorageName : 'st${resourceToken}'
 var effectiveContainerRegistryName = !empty(containerRegistryName) ? containerRegistryName : 'acr${resourceToken}'
 var effectiveAiGatewayName = !empty(aiGatewayName) ? aiGatewayName : 'aigw-${resourceToken}'
-var effectiveAppInsightsName = !empty(appInsightsName) ? appInsightsName : take('${effectiveAiGatewayName}-insights', 64)
-var effectiveLogAnalyticsWorkspaceName = !empty(logAnalyticsWorkspaceName) ? logAnalyticsWorkspaceName : take('${effectiveAiGatewayName}-logs', 63)
 var effectiveAgentAppInsightsName = !empty(agentAppInsightsName) ? agentAppInsightsName : take('${effectiveAiServicesName}-appinsights', 64)
 var effectiveAgentLogAnalyticsWorkspaceName = !empty(agentLogAnalyticsWorkspaceName) ? agentLogAnalyticsWorkspaceName : take('${effectiveAiServicesName}-logs', 63)
 var effectiveModelAliasBackends = empty(modelAliasBackends) ? [
@@ -270,7 +278,7 @@ module aiGateway './ai-gateway/main.bicep' = {
   scope: gatewayRg
   params: {
     location: location
-    gatewayLocation: aiGatewayLocation
+    gatewayLocation: effectiveAiGatewayLocation
     gatewayName: effectiveAiGatewayName
     foundryAgentsResourceGroupName: foundryAgentsRg.name
     foundryAgentsAccountName: foundryAgents.outputs.aiServicesName
@@ -281,8 +289,8 @@ module aiGateway './ai-gateway/main.bicep' = {
     tags: tags
     enableMonitoring: enableMonitoring
     deployApimGatewayViaBicep: true
-    appInsightsName: effectiveAppInsightsName
-    logAnalyticsWorkspaceName: effectiveLogAnalyticsWorkspaceName
+    appInsightsName: appInsightsName
+    logAnalyticsWorkspaceName: logAnalyticsWorkspaceName
     deployFoundryProvider: true
     foundryProviderName: 'foundry'
     foundryProviderDisplayName: 'Foundry'
@@ -412,7 +420,7 @@ output GITHUB_REPOSITORY string = githubRepository
 output TOOLBOX_NAME string = 'repo-digest-tools'
 output ENABLE_AI_GATEWAY bool = true
 output AI_GATEWAY_NAME string = effectiveAiGatewayName
-output AI_GATEWAY_LOCATION string = aiGatewayLocation
+output AI_GATEWAY_LOCATION string = effectiveAiGatewayLocation
 output AI_GATEWAY_RESOURCE_ID string = aiGateway.outputs.apimGatewayId
 output AI_GATEWAY_MODEL_ALIAS_IDS array = aiGateway.outputs.modelAliasIds
 output AI_GATEWAY_DEFAULT_MODEL_ALIAS_NAME string = aiGateway.outputs.defaultModelAliasName
